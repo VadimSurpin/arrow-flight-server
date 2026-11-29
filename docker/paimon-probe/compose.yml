@@ -1,0 +1,43 @@
+name: arrowflight-paimon-probe
+
+services:
+  server:
+    image: ${FLIGHT_RUNTIME_IMAGE:-arrowflight-paimon-runtime:local}
+    hostname: server
+    command: ["server"]
+    environment:
+      FLIGHT_ALLOW_INSECURE: "true"
+      TABLE_FORMAT: paimon
+      FLIGHT_DATA_DIR: /data/paimon-warehouse
+      FLIGHT_PORT: "32010"
+      FLIGHT_HOSTS: server
+      FLIGHT_LOCALHOST: server
+      FLIGHT_LOCAL_STORAGE_HOST: server
+      HAZELCAST_PORT: "5701"
+      FLIGHT_METRICS_PORT: "9404"
+    volumes:
+      - paimon-data:/data
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/server/32010"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  probe:
+    build:
+      context: .
+      args:
+        FLIGHT_RUNTIME_IMAGE: ${FLIGHT_RUNTIME_IMAGE:-arrowflight-paimon-runtime:local}
+    command: ["bash", "/paimon-probe/probe.sh"]
+    environment:
+      FLIGHT_HOST: server
+      FLIGHT_PORT: "32010"
+      PAIMON_WAREHOUSE: /data/paimon-warehouse
+    volumes:
+      - paimon-data:/data
+    depends_on:
+      server:
+        condition: service_healthy
+
+volumes:
+  paimon-data:
