@@ -61,3 +61,6 @@ skills-lock.json
 Thumbs.db
 desktop.ini
 benchmark-results.json
+
+# PNG images
+*.[pP][nN][gG]
