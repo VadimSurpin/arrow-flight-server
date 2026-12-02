@@ -147,11 +147,13 @@ public final class FlightMetadata implements ConnectorMetadata {
         if (!handle.constraint().isAll()) {
             return TableStatistics.empty();
         }
-        long rows = service.estimate(handle.remoteSchema(), handle.remoteTable());
-        if (rows < 0) {
-            return TableStatistics.empty();
-        }
-        return TableStatistics.builder().setRowCount(Estimate.of(rows)).build();
+        List<FlightColumnHandle> requested = handle.columns().orElseGet(() -> columns(handle)).stream()
+                .filter(FlightStatistics::supportsColumn)
+                .toList();
+        List<String> names = requested.stream().map(FlightColumnHandle::remoteName).distinct().toList();
+        return service.tableStatistics(handle.remoteSchema(), handle.remoteTable(), names)
+                .map(statistics -> FlightStatistics.toTrino(statistics, requested))
+                .orElseGet(TableStatistics::empty);
     }
 
     @Override

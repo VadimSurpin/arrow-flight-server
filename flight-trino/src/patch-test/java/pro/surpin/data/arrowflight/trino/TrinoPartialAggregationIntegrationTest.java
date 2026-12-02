@@ -247,6 +247,18 @@ class TrinoPartialAggregationIntegrationTest {
                 .setSystemProperty("task_concurrency", Integer.toString(concurrency)).build();
     }
 
+    /** Checks that Trino exposes bounds and null fractions from the Flight server. */
+    @Test
+    void exposesFlightColumnStatistics() {
+        var stats = trino.execute("SHOW STATS FOR single_flight.test_schema.grouped").getMaterializedRows();
+        var id = stats.stream().filter(row -> "id".equals(row.getField(0))).findFirst().orElseThrow();
+        assertEquals(0.0, id.getField(3));
+        assertEquals("0", id.getField(5));
+        assertEquals("5", id.getField(6));
+        var table = stats.stream().filter(row -> row.getField(0) == null).findFirst().orElseThrow();
+        assertEquals(6.0, table.getField(4));
+    }
+
     /** Checks global and grouped counts across two real endpoints, including repeated and null keys. */
     @Test
     void mergesPartialCountsWithoutWorkers() {

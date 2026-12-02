@@ -2,6 +2,7 @@ package pro.surpin.data.arrowflight.trino.metadata;
 
 import pro.surpin.data.arrowflight.trino.FlightConnector;
 import pro.surpin.data.arrowflight.trino.client.FlightService;
+import pro.surpin.data.arrowflight.trino.client.FlightTableStatistics;
 import pro.surpin.data.arrowflight.trino.read.FlightPageSourceProvider;
 import pro.surpin.data.arrowflight.trino.read.FlightSplitManager;
 
@@ -35,6 +36,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.nio.charset.StandardCharsets;
+import java.io.IOException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -236,20 +239,66 @@ class FlightMetadataTest {
         assertTrue(metadata.applyFilter(SESSION, result.getHandle(), new Constraint(summary)).isEmpty());
     }
 
+    /**
+     * Maps server estimates to the corresponding Trino column handles.
+     *
+     * @throws IOException if the response fixture is invalid
+     */
     @Test
-    void reportsServerRowCountToTrino() {
-        when(service.estimate("Sales", "Orders")).thenReturn(125L);
+    void reportsServerStatisticsToTrino() throws IOException {
+        var source = FlightTableStatistics.parse("""
+                {"rows":125,"columns":{
+                    "ID":{"min":1,"max":100,"nulls":25,"bytes":800,"ndv":80,"separableGroups":2},
+                    "Name":{"min":1,"max":20,"nulls":0,"bytes":340,"ndv":null}
+                }}
+                """.getBytes(StandardCharsets.UTF_8));
+        when(service.tableStatistics("Sales", "Orders", List.of("ID", "Name"))).thenReturn(Optional.of(source));
 
         io.trino.spi.statistics.TableStatistics statistics =
                 metadata.getTableStatistics(SESSION, orders());
 
         assertEquals(125.0, statistics.getRowCount().getValue());
-        assertTrue(statistics.getColumnStatistics().isEmpty());
+        var handles = metadata.getColumnHandles(SESSION, orders());
+        var id = statistics.getColumnStatistics().get(handles.get("id"));
+        assertEquals(80.0, id.getDistinctValuesCount().getValue());
+        assertEquals(0.2, id.getNullsFraction().getValue());
+        assertEquals(800.0, id.getDataSize().getValue());
+        assertEquals(new io.trino.spi.statistics.DoubleRange(1, 100), id.getRange().orElseThrow());
+        var name = statistics.getColumnStatistics().get(handles.get("name"));
+        assertTrue(name.getDistinctValuesCount().isUnknown());
+        assertTrue(name.getRange().isEmpty());
+        assertEquals(0.0, name.getNullsFraction().getValue());
     }
 
+    /**
+     * Requests physical projection names and omits unsafe bounds or null fractions.
+     *
+     * @throws IOException if the response fixture is invalid
+     */
+    @Test
+    void keepsProjectedUnknownEstimatesUnknown() throws IOException {
+        var source = FlightTableStatistics.parse("""
+                {"rows":0,"columns":{"ID":{
+                    "min":9007199254740992.0,"max":9007199254740994.0,"nulls":0,"bytes":0
+                }}}
+                """.getBytes(StandardCharsets.UTF_8));
+        when(service.tableStatistics("Sales", "Orders", List.of("ID"))).thenReturn(Optional.of(source));
+        var table = orders();
+        var id = (FlightColumnHandle) metadata.getColumnHandles(SESSION, table).get("id");
+        var statistics = metadata.getTableStatistics(SESSION, table.withColumns(List.of(id)));
+        assertEquals(0.0, statistics.getRowCount().getValue());
+        assertEquals(1, statistics.getColumnStatistics().size());
+        var column = statistics.getColumnStatistics().get(id);
+        assertTrue(column.getNullsFraction().isUnknown());
+        assertTrue(column.getRange().isEmpty());
+        assertEquals(0.0, column.getDataSize().getValue());
+        verify(service).tableStatistics("Sales", "Orders", List.of("ID"));
+    }
+
+    /** Keeps unavailable table statistics unknown. */
     @Test
     void keepsUnavailableRowCountUnknown() {
-        when(service.estimate("Sales", "Orders")).thenReturn(-1L);
+        when(service.tableStatistics("Sales", "Orders", List.of("ID", "Name"))).thenReturn(Optional.empty());
 
         assertTrue(metadata.getTableStatistics(SESSION, orders()).isEmpty());
     }
@@ -263,8 +312,9 @@ class FlightMetadataTest {
         assertTrue(metadata.getTableStatistics(SESSION, table.withConstraint(filter)).isEmpty());
         assertEquals(0.0, metadata.getTableStatistics(SESSION, table.withConstraint(TupleDomain.none()))
                 .getRowCount().getValue());
-        org.mockito.Mockito.verify(service, org.mockito.Mockito.never()).estimate(
-                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString());
+        org.mockito.Mockito.verify(service, org.mockito.Mockito.never()).tableStatistics(
+                org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.anyList());
     }
 
     @Test

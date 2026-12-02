@@ -204,7 +204,10 @@ class FlightConnectorEndToEndTest {
             assertEquals(1, statisticsRequests.size());
             assertEquals("sales", statisticsRequests.getFirst().path("schema").asText());
             assertEquals("Orders", statisticsRequests.getFirst().path("table").asText());
-            assertEquals(0, statisticsRequests.getFirst().path("columns").size());
+            var columns = statisticsRequests.getFirst().path("columns");
+            assertEquals(2, columns.size());
+            assertEquals("ID", columns.get(0).asText());
+            assertEquals("Name", columns.get(1).asText());
         } finally {
             connector.shutdown();
         }
