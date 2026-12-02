@@ -29,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 /** Flight server access through the shared flight-client-core client. */
@@ -98,29 +99,69 @@ public final class CoreFlightService implements FlightService {
 
     @Override
     public long estimate(String schema, String table) {
+        return requestStatistics(schema, table, List.of(), body -> {
+            var rows = JSON.readTree(body).path("rows");
+            return rows.isIntegralNumber() && rows.canConvertToLong() && rows.longValue() >= 0
+                    ? rows.longValue() : -1L;
+        }).orElse(-1L);
+    }
+
+    @Override
+    public Optional<FlightTableStatistics> tableStatistics(String schema, String table, List<String> columns) {
+        return requestStatistics(schema, table, List.copyOf(columns), FlightTableStatistics::parse);
+    }
+
+    /**
+     * Requests and decodes a single statistics result.
+     *
+     * @param schema remote schema name
+     * @param table remote table name
+     * @param columns remote column names
+     * @param decoder response decoder
+     * @param <T> decoded result type
+     * @return decoded result when available
+     */
+    private <T> Optional<T> requestStatistics(String schema, String table, List<String> columns,
+            StatisticsDecoder<T> decoder) {
         Client client = client();
         try {
             return client.retryWithBackoff(() -> {
-                byte[] request = JSON.writeValueAsBytes(Map.of("schema", schema, "table", table, "columns", List.of()));
+                byte[] request = JSON.writeValueAsBytes(Map.of("schema", schema, "table", table, "columns", columns));
                 var results = client.getFlightClient().doAction(
                         new Action("arrowflight.table_statistics", request), callOptions(client));
                 if (!results.hasNext()) {
-                    return -1L;
+                    return Optional.empty();
                 }
-                var rows = JSON.readTree(results.next().getBody()).path("rows");
+                byte[] body = results.next().getBody();
                 if (results.hasNext()) {
                     throw new IllegalStateException("Flight returned multiple table statistics results");
                 }
-                return rows.isIntegralNumber() && rows.canConvertToLong() && rows.longValue() >= 0
-                        ? rows.longValue() : -1L;
-            }, "estimateTrinoTable");
+                return Optional.of(decoder.decode(body));
+            }, "readTrinoTableStatistics");
         } catch (FlightRuntimeException e) {
             if (e.status().code() == CallStatus.UNIMPLEMENTED.code()
                     || e.status().code() == CallStatus.NOT_FOUND.code()) {
-                return -1L;
+                return Optional.empty();
             }
             throw e;
         }
+    }
+
+    /**
+     * Decodes a statistics response body.
+     *
+     * @param <T> decoded result type
+     */
+    @FunctionalInterface
+    private interface StatisticsDecoder<T> {
+        /**
+         * Decodes the response body.
+         *
+         * @param body response bytes
+         * @return decoded statistics
+         * @throws IOException if the response is invalid
+         */
+        T decode(byte[] body) throws IOException;
     }
 
     @Override

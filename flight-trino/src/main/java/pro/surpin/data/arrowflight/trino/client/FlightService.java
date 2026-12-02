@@ -9,6 +9,7 @@ import pro.surpin.data.arrowflight.client.query.QueryEndpoints;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /** Calls the connector makes to the Arrow Flight SQL server. */
 public interface FlightService extends AutoCloseable {
@@ -44,6 +45,16 @@ public interface FlightService extends AutoCloseable {
      * @return row count, or negative one when unavailable
      */
     long estimate(String schema, String table);
+
+    /**
+     * Gets statistics for the table and selected columns without planning a scan.
+     *
+     * @param schema remote schema name
+     * @param table remote table name
+     * @param columns remote column names
+     * @return statistics when available
+     */
+    Optional<FlightTableStatistics> tableStatistics(String schema, String table, List<String> columns);
 
     /**
      * Opens a reader for one planned endpoint.

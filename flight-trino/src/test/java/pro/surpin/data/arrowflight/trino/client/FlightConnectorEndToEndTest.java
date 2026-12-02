@@ -78,6 +78,7 @@ class FlightConnectorEndToEndTest {
     private BufferAllocator allocator;
     private FlightServer server;
     private String statisticsBody = "{\"rows\":2,\"columns\":{}}";
+    private int statisticsResultCount = 1;
     private org.apache.arrow.flight.CallStatus statisticsFailure;
     private final List<com.fasterxml.jackson.databind.JsonNode> statisticsRequests = new ArrayList<>();
     private final List<String> queries = new CopyOnWriteArrayList<>();
@@ -232,6 +233,50 @@ class FlightConnectorEndToEndTest {
         }
     }
 
+    /** Checks named columns and pending NDV without planning a scan. */
+    @Test
+    void readsSelectedColumnStatistics() {
+        var config = new pro.surpin.data.arrowflight.client.Configuration("localhost", server.getPort(), "", "", "token");
+        config.setMaxRetries(0);
+        statisticsBody = """
+                {"rows":2,"columns":{"ID":{"ndv":null,"nulls":0,"futureField":true}},"futureField":true}
+                """;
+        try (var service = new CoreFlightService(config)) {
+            var result = service.tableStatistics("sales", "Orders", List.of("ID")).orElseThrow();
+            assertEquals(java.util.OptionalLong.of(2), result.rows());
+            assertEquals(java.util.OptionalLong.empty(), result.columns().get("ID").ndv());
+            assertEquals(java.util.OptionalLong.of(0), result.columns().get("ID").nulls());
+            assertEquals(1, statisticsRequests.size());
+            var request = statisticsRequests.getFirst().path("columns");
+            assertEquals(1, request.size());
+            assertEquals("ID", request.get(0).asText());
+            assertEquals(List.of(), queries);
+        }
+    }
+
+    /** Checks empty, invalid, and unauthorized statistics responses. */
+    @Test
+    void distinguishesMissingStatisticsFromErrors() {
+        var config = new pro.surpin.data.arrowflight.client.Configuration("localhost", server.getPort(), "", "", "token");
+        config.setMaxRetries(0);
+        try (var service = new CoreFlightService(config)) {
+            statisticsResultCount = 0;
+            assertEquals(java.util.Optional.empty(), service.tableStatistics("sales", "Orders", List.of("ID")));
+            statisticsResultCount = 2;
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                    () -> service.tableStatistics("sales", "Orders", List.of("ID")));
+            statisticsResultCount = 1;
+            statisticsBody = "{";
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                    () -> service.tableStatistics("sales", "Orders", List.of("ID")));
+            statisticsFailure = org.apache.arrow.flight.CallStatus.UNAUTHORIZED;
+            var error = org.junit.jupiter.api.Assertions.assertThrows(org.apache.arrow.flight.FlightRuntimeException.class,
+                    () -> service.tableStatistics("sales", "Orders", List.of("ID")));
+            assertEquals(org.apache.arrow.flight.CallStatus.UNAUTHORIZED.code(), error.status().code());
+            assertEquals(List.of(), queries);
+        }
+    }
+
     @Test
     void shutdownWithoutUseDoesNotConnect() {
         connector().shutdown();
@@ -253,7 +298,9 @@ class FlightConnectorEndToEndTest {
             }
             try {
                 statisticsRequests.add(new com.fasterxml.jackson.databind.ObjectMapper().readTree(action.getBody()));
-                listener.onNext(new org.apache.arrow.flight.Result(bytes(statisticsBody)));
+                for (int i = 0; i < statisticsResultCount; i++) {
+                    listener.onNext(new org.apache.arrow.flight.Result(bytes(statisticsBody)));
+                }
                 listener.onCompleted();
             } catch (IOException e) {
                 listener.onError(e);
