@@ -5,6 +5,9 @@ The connector uses the Flight server, client core, root build, Docker and CI fro
 the pinned engine patch and runtime Dockerfile live in [trino-fork](../trino-fork/README.md).
 Build and test with Java 21, Maven, Git and Python 3; use Linux/WSL for integration tests.
 
+For an example that follows `AVG` through the connector, Flight, and Trino's final
+aggregation, see [Trino and Flight partial aggregation](../docs/architecture/trino-flight-partial-aggregation.md).
+
 ## Build and verify
 
 Run from the repository root:
