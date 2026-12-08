@@ -1,6 +1,6 @@
 # Trino and Flight partial aggregation
 
-[Query flow diagram (Excalidraw, Russian labels)](./trino-flight-partial-aggregation.excalidraw)
+[Query flow diagram (Excalidraw)](./trino-flight-partial-aggregation.excalidraw)
 
 This walkthrough uses patched Trino with partial aggregation pushdown enabled. The example assumes `x` is a `DOUBLE` column in `flight.sales.orders`.
 
