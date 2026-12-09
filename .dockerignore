@@ -1,8 +1,14 @@
 .git
 .idea
 .vscode
+.memory
+skills-lock.json
 target
 **/target
 *.iml
 *.log
 docker-compose.override.yml
+benchmarks/benchbase-spark/results
+benchmarks/ci/results
+benchmarks/suites/runs
+benchmarks/tpch-k8s/results

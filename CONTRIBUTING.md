@@ -56,10 +56,10 @@ See [docs/user_guides/build-test-and-scripts.md](docs/user_guides/build-test-and
 ./mvnw test -P perf
 ```
 
-Run linting before submitting:
+After each code change, compile, run lint checks, and run tests.
 
 ```bash
-./mvnw compile checkstyle:check spotbugs:check
+./mvnw compile checkstyle:check spotbugs:check && ./mvnw test
 ```
 
 ---
@@ -68,7 +68,7 @@ Run linting before submitting:
 
 - **Javadoc** is required on every class and every non-`@Override` method: single-sentence summary, then `@param`/`@return`/`@throws`. No HTML tags. Keep it short.
 - **Checkstyle** and **SpotBugs** are enforced in CI and will fail the build. Suppressions go in `spotbugs-exclude.xml` with a rationale comment.
-- **Tests** use JUnit 5 with tags: `unit`, `integration`, `spark`, `perf`, `smoke`. No PowerMock.
+- **Tests** use JUnit 5 with tags: `unit`, `integration`, `spark`, `perf`, `smoke`. Use Mockito for mocks.
 - New code paths must have unit test coverage. Bug fixes must include a regression test.
 - Java 21 only — no preview features.
 - Match the style of the file you are editing. When in doubt, check a neighboring file.
