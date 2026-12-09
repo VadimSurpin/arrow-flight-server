@@ -1,6 +1,7 @@
 package pro.surpin.data.arrowflight.server.services;
 
 import pro.surpin.data.arrowflight.server.model.HandleState;
+import pro.surpin.data.arrowflight.server.model.HandleState.PaimonRead;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -60,6 +61,13 @@ final class EndpointTicketCodec {
                 writeString(output, state.serverUri());
                 output.writeLong(state.bytes());
                 output.writeBoolean(state.loadTracked());
+                PaimonRead scan = state.paimonRead();
+                if (scan != null) {
+                    writeString(output, scan.duckSql());
+                    writeString(output, scan.tableUri());
+                    output.writeLong(scan.snapshotId());
+                    writeString(output, scan.schemaJson());
+                }
             }
             byte[] payload = payloadBytes.toByteArray();
             byte[] signature = sign(payload);
@@ -110,10 +118,12 @@ final class EndpointTicketCodec {
             String serverUri = readString(input);
             long bytes = input.readLong();
             boolean loadTracked = input.readBoolean();
+            PaimonRead scan = input.available() == 0 ? null
+                    : new PaimonRead(readString(input), readString(input), input.readLong(), readString(input));
             if (input.available() != 0) {
                 throw new IllegalArgumentException("Unexpected Flight endpoint ticket data");
             }
-            return new HandleState(query, paths, serverUri, bytes, loadTracked);
+            return new HandleState(query, paths, serverUri, bytes, loadTracked, scan);
         } catch (IOException e) {
             throw new IllegalArgumentException("Malformed Flight endpoint ticket", e);
         }

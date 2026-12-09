@@ -1,6 +1,13 @@
 package pro.surpin.data.arrowflight.server.adapters.paimon;
 
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.jooq.Select;
+import org.jooq.impl.DSL;
+import pro.surpin.data.arrowflight.server.TableProvider;
+import pro.surpin.data.arrowflight.server.model.HandleState;
+import pro.surpin.data.arrowflight.server.model.HandleState.PaimonRead;
 import pro.surpin.data.arrowflight.server.TableProvider.EmptyScan;
 import pro.surpin.data.arrowflight.server.TableProvider.PaimonSnapshot;
 import pro.surpin.data.arrowflight.server.TableProvider.ScanSource;
@@ -11,6 +18,8 @@ import pro.surpin.data.arrowflight.server.services.ParquetQueryParser;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -22,7 +31,10 @@ public final class PaimonQueryPlanner {
                     + "(\"[^\"]+\"|`[^`]+`|[A-Za-z_][\\w$]*)",
             Pattern.CASE_INSENSITIVE);
 
-    private final PaimonTableProvider provider;
+    /** DuckDB view used for the Arrow input of an HDFS scan. */
+    public static final String ARROW_SOURCE = "arrowflight_paimon_input";
+
+    private final TableProvider provider;
     private final MetadataService metadataService;
 
     /**
@@ -30,8 +42,21 @@ public final class PaimonQueryPlanner {
      *
      * @param schema Arrow schema of the query result
      * @param duckSql DuckDB SQL reading the Paimon table
+     * @param arrowScan pinned Arrow input or null for a native scan
      */
-    public record PlannedPaimonQuery(Schema schema, String duckSql) {
+    public record PlannedPaimonQuery(Schema schema, String duckSql, PaimonRead arrowScan) {
+        /**
+         * Creates an endpoint state retaining the original query for authorization.
+         *
+         * @param query original Flight SQL query
+         * @return endpoint state
+         */
+        public HandleState endpointState(String query) {
+            if (arrowScan == null) {
+                return HandleState.forQuery(duckSql);
+            }
+            return new HandleState(query, null, null, 0L, false, arrowScan);
+        }
     }
 
     /**
@@ -40,7 +65,7 @@ public final class PaimonQueryPlanner {
      * @param provider table provider for the warehouse
      * @param metadataService service that builds Arrow schemas
      */
-    public PaimonQueryPlanner(PaimonTableProvider provider, MetadataService metadataService) {
+    public PaimonQueryPlanner(TableProvider provider, MetadataService metadataService) {
         this.provider = provider;
         this.metadataService = metadataService;
     }
@@ -83,9 +108,51 @@ public final class PaimonQueryPlanner {
         }
         TableIdentifier table = new TableIdentifier(query.schema, query.table);
         TableScanPlan scan = provider.planScan(table);
-        String duckSql = rewriteFrom(sql, table, scan.source());
         Schema schema = metadataService.getQuerySchema(query, scan.tableSchema());
-        return new PlannedPaimonQuery(schema, duckSql);
+        if (provider instanceof HdfsPaimonTableProvider) {
+            return planArrowQuery(sql, scan, schema);
+        }
+        String duckSql = rewriteFrom(sql, table, scan.source());
+        return new PlannedPaimonQuery(schema, duckSql, null);
+    }
+
+    /**
+     * Replaces the parsed FROM source with the per-request Arrow view.
+     *
+     * @param sql original query
+     * @param scan pinned table scan
+     * @param schema result schema
+     * @return plan streaming Paimon rows into DuckDB
+     * @throws IOException if the query shape cannot be streamed
+     */
+    private static PlannedPaimonQuery planArrowQuery(String sql, TableScanPlan scan, Schema schema)
+            throws IOException {
+        var query = DSL.using(org.jooq.SQLDialect.DEFAULT).parser().parseQuery(sql);
+        if (!(query instanceof Select<?> select) || select.$from().size() != 1
+                || select.$from().getFirst().getSchema() == null) {
+            throw new IOException("HDFS Paimon queries must select from one schema-qualified table");
+        }
+        var original = select.$from().getFirst();
+        var input = DSL.table(DSL.name(ARROW_SOURCE)).as(original.getUnqualifiedName());
+        String duckSql = select.$from(List.of(input)).getSQL(org.jooq.conf.ParamType.INLINED);
+        PaimonSnapshot snapshot = scan.source() instanceof PaimonSnapshot s ? s : null;
+        PaimonRead read = new PaimonRead(duckSql, snapshot == null ? null : snapshot.tablePath().toString(),
+                snapshot == null ? -1L : snapshot.snapshotId(), scan.tableSchema().toJson());
+        return new PlannedPaimonQuery(schema, duckSql, read);
+    }
+
+    /**
+     * Opens a bounded Arrow reader for a planned HDFS query.
+     *
+     * @param allocator Arrow allocator
+     * @param scan planned read
+     * @param batchSize maximum rows per batch
+     * @param cancelled client cancellation check
+     * @return source reader
+     */
+    public ArrowReader openReader(BufferAllocator allocator, PaimonRead scan, int batchSize,
+            BooleanSupplier cancelled) {
+        return new PaimonArrowReader(allocator, (HdfsPaimonTableProvider) provider, scan, batchSize, cancelled);
     }
 
     /**
@@ -107,7 +174,7 @@ public final class PaimonQueryPlanner {
         if (source instanceof PaimonSnapshot snapshot) {
             from = PaimonScanSql.fromClause(snapshot);
         } else if (source instanceof EmptyScan) {
-            Path tableDir = provider.tableDirectory(table);
+            Path tableDir = ((PaimonTableProvider) provider).tableDirectory(table);
             from = PaimonScanSql.fromClause(tableDir);
         } else {
             throw new IOException("Unsupported Paimon scan source: "

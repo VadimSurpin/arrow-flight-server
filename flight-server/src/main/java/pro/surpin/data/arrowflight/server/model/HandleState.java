@@ -12,9 +12,35 @@ import java.util.Objects;
  * @param serverUri URI of the server holding the files
  * @param bytes total file size
  * @param loadTracked whether the bytes were added to distributed server load
+ * @param paimonRead pinned Arrow input or null for other queries
  */
 public record HandleState(String query, String[] filePaths, String serverUri,
-        long bytes, boolean loadTracked) implements Serializable {
+        long bytes, boolean loadTracked, PaimonRead paimonRead) implements Serializable {
+
+    /**
+     * Describes a Paimon scan whose Arrow output is registered with DuckDB.
+     *
+     * @param duckSql query over the Arrow input
+     * @param tableUri qualified table path or null for an empty scan
+     * @param snapshotId pinned snapshot identifier
+     * @param schemaJson Arrow input schema
+     */
+    public record PaimonRead(String duckSql, String tableUri, long snapshotId, String schemaJson)
+            implements Serializable {
+    }
+
+    /**
+     * Creates state for an existing file-based or native SQL endpoint.
+     *
+     * @param query SQL query text
+     * @param filePaths paths to Parquet files
+     * @param serverUri target node URI
+     * @param bytes total file size
+     * @param loadTracked whether distributed load was reserved
+     */
+    public HandleState(String query, String[] filePaths, String serverUri, long bytes, boolean loadTracked) {
+        this(query, filePaths, serverUri, bytes, loadTracked, null);
+    }
 
     /**
      * Compares handle states using file-path contents.
@@ -32,7 +58,8 @@ public record HandleState(String query, String[] filePaths, String serverUri,
                 && loadTracked == state.loadTracked
                 && Objects.equals(query, state.query)
                 && Arrays.equals(filePaths, state.filePaths)
-                && Objects.equals(serverUri, state.serverUri);
+                && Objects.equals(serverUri, state.serverUri)
+                && Objects.equals(paimonRead, state.paimonRead);
     }
 
     /**
@@ -42,7 +69,7 @@ public record HandleState(String query, String[] filePaths, String serverUri,
      */
     @Override
     public int hashCode() {
-        int result = Objects.hash(query, serverUri, bytes, loadTracked);
+        int result = Objects.hash(query, serverUri, bytes, loadTracked, paimonRead);
         return 31 * result + Arrays.hashCode(filePaths);
     }
 
@@ -57,7 +84,8 @@ public record HandleState(String query, String[] filePaths, String serverUri,
                 + ", filePaths=" + Arrays.toString(filePaths)
                 + ", serverUri=" + serverUri
                 + ", bytes=" + bytes
-                + ", loadTracked=" + loadTracked + "]";
+                + ", loadTracked=" + loadTracked
+                + ", paimonRead=" + paimonRead + "]";
     }
 
     /**

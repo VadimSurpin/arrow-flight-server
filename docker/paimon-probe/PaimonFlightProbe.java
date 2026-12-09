@@ -1,10 +1,13 @@
 import org.apache.arrow.flight.FlightClient;
+import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.sql.FlightSqlClient;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 
 import java.nio.file.Files;
@@ -14,6 +17,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Properties;
 
@@ -35,18 +39,79 @@ public final class PaimonFlightProbe {
             throw new IllegalArgumentException(
                     "Usage: PaimonFlightProbe <warehousePath> <host> <port>");
         }
-        Path warehouse = Path.of(args[0]);
+        String warehouse = args[0];
         String host = args[1];
         int port = Integer.parseInt(args[2]);
 
-        createFixture(warehouse);
         try (BufferAllocator allocator = new RootAllocator();
                 FlightSqlClient client = flightSqlClient(allocator, host, port)) {
-            checkRows(client, "SELECT id FROM demo.orders ORDER BY id", List.of(1L, 2L, 3L));
-            checkCount(client, "SELECT COUNT(*) AS c FROM demo.orders", 3L);
-            checkCount(client, "SELECT SUM(price) AS s FROM demo.orders", 600L);
+            if (warehouse.startsWith("hdfs://")) {
+                checkHdfs(client, warehouse);
+            } else {
+                createFixture(Path.of(warehouse));
+                checkOrders(client);
+            }
         }
         System.out.println("PASS Paimon Flight SQL probe");
+    }
+
+    /**
+     * Verifies stable Flight tickets across commits in HDFS.
+     *
+     * @param client Flight SQL client
+     * @param warehouse qualified HDFS warehouse URI
+     * @throws Exception on fixture or query failure
+     */
+    private static void checkHdfs(FlightSqlClient client, String warehouse) throws Exception {
+        try (HdfsPaimonFixture fixture = new HdfsPaimonFixture(warehouse)) {
+            fixture.create();
+            checkOrders(client);
+            checkRows(client, "SELECT id FROM demo.orders WHERE name = 'banana' ORDER BY id", List.of(2L));
+            checkBinary(client);
+
+            String sum = "SELECT SUM(price) AS s FROM demo.orders";
+            String countEmpty = "SELECT COUNT(*) AS c FROM demo.empty_orders";
+            FlightInfo pinnedSum = client.execute(sum);
+            FlightInfo pinnedEmpty = client.execute(countEmpty);
+            fixture.changeTables();
+
+            checkScalar(client, pinnedSum, "pinned orders snapshot", 600L);
+            checkCount(client, sum, 650L);
+            checkScalar(client, pinnedEmpty, "pinned empty table", 0L);
+            checkCount(client, countEmpty, 1L);
+        }
+    }
+
+    /**
+     * Checks that an HDFS binary value survives the Arrow scan.
+     *
+     * @param client Flight SQL client
+     * @throws Exception on query failure or unexpected value
+     */
+    private static void checkBinary(FlightSqlClient client) throws Exception {
+        String sql = "SELECT payload FROM demo.orders WHERE id = 2 AND recorded_at IS NOT NULL";
+        try (FlightStream stream = client.getStream(client.execute(sql).getEndpoints().getFirst().getTicket())) {
+            if (!stream.next() || stream.getRoot().getRowCount() != 1) {
+                throw new IllegalStateException(sql + ": expected one row");
+            }
+            VarBinaryVector payload = (VarBinaryVector) stream.getRoot().getVector("payload");
+            if (!Arrays.equals(payload.get(0), new byte[]{2}) || stream.next()) {
+                throw new IllegalStateException(sql + ": expected one payload with byte 2");
+            }
+        }
+        System.out.println("PASS HDFS binary and timestamp columns");
+    }
+
+    /**
+     * Checks rows and aggregates shared by both warehouse modes.
+     *
+     * @param client Flight SQL client
+     * @throws Exception on query failure
+     */
+    private static void checkOrders(FlightSqlClient client) throws Exception {
+        checkRows(client, "SELECT id FROM demo.orders ORDER BY id", List.of(1L, 2L, 3L));
+        checkCount(client, "SELECT COUNT(*) AS c FROM demo.orders", 3L);
+        checkCount(client, "SELECT SUM(price) AS s FROM demo.orders", 600L);
     }
 
     /**
@@ -173,20 +238,39 @@ public final class PaimonFlightProbe {
      */
     private static void checkCount(FlightSqlClient client, String sql, long expected)
             throws Exception {
-        Long actual = null;
-        try (FlightStream stream = client.getStream(
-                client.execute(sql).getEndpoints().get(0).getTicket())) {
-            while (stream.next()) {
-                VectorSchemaRoot root = stream.getRoot();
-                BigIntVector value = (BigIntVector) root.getVector(0);
-                if (root.getRowCount() > 0) {
-                    actual = value.get(0);
-                }
+        checkScalar(client, client.execute(sql), sql, expected);
+    }
+
+    /**
+     * Checks that an already planned query returns exactly one numeric value.
+     *
+     * @param client Flight SQL client
+     * @param info planned query
+     * @param label description for the result
+     * @param expected expected value
+     * @throws Exception on query failure or unexpected result
+     */
+    private static void checkScalar(FlightSqlClient client, FlightInfo info, String label, long expected)
+            throws Exception {
+        try (FlightStream stream = client.getStream(info.getEndpoints().getFirst().getTicket())) {
+            if (!stream.next() || stream.getRoot().getRowCount() != 1
+                    || !matchesValue(stream.getRoot(), expected) || stream.next()) {
+                throw new IllegalStateException(label + ": expected exactly one value equal to " + expected);
             }
         }
-        if (actual == null || actual != expected) {
-            throw new IllegalStateException(sql + ": expected " + expected + ", got " + actual);
-        }
-        System.out.println("PASS " + sql + " -> " + actual);
+        System.out.println("PASS " + label + " -> " + expected);
+    }
+
+    /**
+     * Compares a numeric aggregate with the expected value.
+     *
+     * @param root batch containing the aggregate
+     * @param expected expected value
+     * @return whether the batch contains the expected value
+     */
+    private static boolean matchesValue(VectorSchemaRoot root, long expected) {
+        FieldVector value = root.getVector(0);
+        return value.getObject(0) instanceof Number number
+                && new java.math.BigDecimal(number.toString()).compareTo(java.math.BigDecimal.valueOf(expected)) == 0;
     }
 }

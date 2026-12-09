@@ -1,24 +1,33 @@
 package pro.surpin.data.arrowflight.server.adapters.paimon;
 
+import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import pro.surpin.data.arrowflight.server.TableProvider.EmptyScan;
+import pro.surpin.data.arrowflight.server.TableProvider.PaimonSnapshot;
+import pro.surpin.data.arrowflight.server.TableProvider.TableIdentifier;
+import pro.surpin.data.arrowflight.server.TableProvider.TableScanPlan;
 import pro.surpin.data.arrowflight.server.adapters.ParquetAdapter;
 import pro.surpin.data.arrowflight.server.adapters.paimon.PaimonQueryPlanner.PlannedPaimonQuery;
 import pro.surpin.data.arrowflight.server.services.MetadataService;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /** Verifies Paimon SQL planning into DuckDB native scans. */
 class PaimonQueryPlannerTest {
@@ -100,6 +109,54 @@ class PaimonQueryPlannerTest {
         assertEquals("price", schema.getFields().get(0).getName());
         assertEquals("id", schema.getFields().get(1).getName());
         assertFalse(planned.duckSql().contains("snapshot_from_id = -1"));
+    }
+
+    /**
+     * Verifies an HDFS ticket retains the original statement and the pinned Arrow input.
+     *
+     * @throws IOException if planning fails
+     */
+    @Tag("unit")
+    @Test
+    void plansHdfsSnapshot() throws IOException {
+        var provider = mock(HdfsPaimonTableProvider.class);
+        var schema = PaimonSchemaParser.parse(TABLE_SCHEMA);
+        var uri = URI.create("hdfs://namenode:8020/warehouse/testdb.db/orders");
+        when(provider.planScan(new TableIdentifier("testdb", "orders")))
+                .thenReturn(new TableScanPlan(schema, new PaimonSnapshot(uri, 4L)));
+        var hdfsPlanner = new PaimonQueryPlanner(provider, new MetadataService(mock(ParquetAdapter.class)));
+        String sql = "SELECT id FROM testdb.orders WHERE price >= 200 ORDER BY id";
+
+        var state = hdfsPlanner.plan(sql).endpointState(sql);
+
+        assertEquals(sql, state.query());
+        assertEquals(uri.toString(), state.paimonRead().tableUri());
+        assertEquals(4L, state.paimonRead().snapshotId());
+        assertEquals(schema, Schema.fromJSON(state.paimonRead().schemaJson()));
+        assertTrue(state.paimonRead().duckSql().contains(PaimonQueryPlanner.ARROW_SOURCE));
+    }
+
+    /**
+     * Verifies an empty HDFS scan produces a typed stream without opening a snapshot.
+     *
+     * @throws IOException if planning or reading fails
+     */
+    @Tag("unit")
+    @Test
+    void plansEmptyHdfsTable() throws IOException {
+        var provider = mock(HdfsPaimonTableProvider.class);
+        var schema = PaimonSchemaParser.parse(TABLE_SCHEMA);
+        when(provider.planScan(new TableIdentifier("testdb", "orders")))
+                .thenReturn(new TableScanPlan(schema, new EmptyScan()));
+        var hdfsPlanner = new PaimonQueryPlanner(provider, new MetadataService(mock(ParquetAdapter.class)));
+
+        var read = hdfsPlanner.plan("SELECT id FROM testdb.orders").arrowScan();
+        assertNull(read.tableUri());
+        try (var allocator = new RootAllocator();
+                var reader = hdfsPlanner.openReader(allocator, read, 2, () -> false)) {
+            assertEquals(schema, reader.getVectorSchemaRoot().getSchema());
+            assertFalse(reader.loadNextBatch());
+        }
     }
 
     /** Verifies joins are rejected instead of silently mis-planned. */

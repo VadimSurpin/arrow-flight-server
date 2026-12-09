@@ -2,19 +2,36 @@ name: arrowflight-paimon-probe
 
 services:
   server:
-    image: ${FLIGHT_RUNTIME_IMAGE:-arrowflight-paimon-runtime:local}
+    build:
+      context: ../..
+      dockerfile: docker/paimon-probe/Dockerfile
+      args:
+        HADOOP_TARBALL_URL: ${HADOOP_TARBALL_URL:-}
+    image: ${PAIMON_PROBE_IMAGE:-arrowflight-paimon-probe:local}
     hostname: server
-    command: ["server"]
+    command:
+      - bash
+      - -ec
+      - |
+        hadoop_cp="$$("$${HADOOP_HOME}/bin/hadoop" classpath --glob)"
+        export CLASSPATH="$${APP_JAR:-/opt/arrowflight/app.jar}:$${HADOOP_CONF_DIR}:$${hadoop_cp}$${CLASSPATH:+:$${CLASSPATH}}"
+        exec java \
+          --add-opens=java.base/java.nio=ALL-UNNAMED \
+          --add-opens=java.base/sun.nio.ch=ALL-UNNAMED \
+          --add-opens=java.base/java.lang=ALL-UNNAMED \
+          -Dio.netty.tryReflectionSetAccessible=true \
+          -cp "$${CLASSPATH}" \
+          pro.surpin.data.arrowflight.server.HadoopArrowFlightServer \
+          --data-dir "$${PAIMON_WAREHOUSE:-/data/paimon-warehouse}" \
+          --port 32010 \
+          --hosts server \
+          --localhost server \
+          --storage-host server \
+          --hazelcast-port 5701 \
+          --metrics-port 9404
     environment:
       FLIGHT_ALLOW_INSECURE: "true"
       TABLE_FORMAT: paimon
-      FLIGHT_DATA_DIR: /data/paimon-warehouse
-      FLIGHT_PORT: "32010"
-      FLIGHT_HOSTS: server
-      FLIGHT_LOCALHOST: server
-      FLIGHT_LOCAL_STORAGE_HOST: server
-      HAZELCAST_PORT: "5701"
-      FLIGHT_METRICS_PORT: "9404"
     volumes:
       - paimon-data:/data
     healthcheck:
@@ -24,10 +41,7 @@ services:
       retries: 24
 
   probe:
-    build:
-      context: .
-      args:
-        FLIGHT_RUNTIME_IMAGE: ${FLIGHT_RUNTIME_IMAGE:-arrowflight-paimon-runtime:local}
+    image: ${PAIMON_PROBE_IMAGE:-arrowflight-paimon-probe:local}
     command: ["bash", "/paimon-probe/probe.sh"]
     environment:
       FLIGHT_HOST: server

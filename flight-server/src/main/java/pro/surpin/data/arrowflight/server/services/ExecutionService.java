@@ -36,6 +36,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 
 import pro.surpin.data.arrowflight.server.adapters.DuckDbAdapter;
+import pro.surpin.data.arrowflight.server.adapters.paimon.PaimonQueryPlanner;
+import pro.surpin.data.arrowflight.server.model.HandleState.PaimonRead;
 import pro.surpin.data.arrowflight.server.adapters.ParquetAdapter;
 import pro.surpin.data.arrowflight.server.adapters.parquet.ParquetTableProvider;
 import pro.surpin.data.arrowflight.server.TableProvider;
@@ -135,6 +137,24 @@ public final class ExecutionService {
         LOGGER.debug("qid={} node={} execution=engine engine=DuckDB(native) query='{}'",
                 LogUtil.qid(), LogUtil.node(), query);
         duckDbAdapter.streamSql(allocator, query, listener, startListener);
+    }
+
+    /**
+     * Streams a pinned Paimon scan through DuckDB.
+     *
+     * @param allocator Arrow allocator
+     * @param planner factory for the Arrow reader
+     * @param scan planned Paimon input and SQL
+     * @param listener Flight stream listener
+     * @param pathTracker runtime execution-path tracker
+     * @throws Exception on scan or stream failure
+     */
+    public void streamPaimon(BufferAllocator allocator, PaimonQueryPlanner planner, PaimonRead scan,
+            FlightProducer.ServerStreamListener listener, ExecutionPathTracker pathTracker) throws Exception {
+        pathTracker.select(ExecutionPath.DUCKDB_SCAN);
+        try (var source = planner.openReader(allocator, scan, duckDbAdapter.batchSize(), listener::isCancelled)) {
+            duckDbAdapter.streamArrowSql(allocator, PaimonQueryPlanner.ARROW_SOURCE, source, scan.duckSql(), listener);
+        }
     }
 
     /**

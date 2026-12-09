@@ -193,7 +193,9 @@ public final class FlightSqlProducer extends BasicFlightSqlProducer implements A
         String failureReason = null;
         try {
             authorization.requireQuery(context == null ? null : context.peerIdentity(), query);
-            if (nativeSql) {
+            if (state.paimonRead() != null) {
+                executionService.streamPaimon(allocator, paimonQueryPlanner, state.paimonRead(), listener, pathTracker);
+            } else if (nativeSql) {
                 executionService.streamSql(allocator, query, listener, true, pathTracker);
             } else {
                 executionService.readParquet(
@@ -298,7 +300,7 @@ public final class FlightSqlProducer extends BasicFlightSqlProducer implements A
         if (paimonQueryPlanner.enabled()) {
             PlannedPaimonQuery planned = planPaimonQuery(query);
             FlightEndpoint endpoint = queryPlanner.createQueryEndpoint(
-                    location.getUri().toString(), planned.duckSql());
+                    location.getUri().toString(), planned.endpointState(query));
             return new FlightInfo(planned.schema(), descriptor, List.of(endpoint), 0L, -1L);
         }
 

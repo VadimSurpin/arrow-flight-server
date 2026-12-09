@@ -1,0 +1,3 @@
+/app.jar
+/.hadoop-cache/*
+!/.hadoop-cache/.gitkeep

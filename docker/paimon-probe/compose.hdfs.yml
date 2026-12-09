@@ -1,0 +1,72 @@
+x-hadoop-config: &hadoop-config
+  - ../hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+  - ../hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+
+x-hdfs-environment: &hdfs-environment
+  HDFS_BLOCK_SIZE_BYTES: "134217728"
+  HDFS_DATANODE_HOSTNAME: hdfs-datanode
+
+services:
+  hdfs-namenode:
+    image: ${PAIMON_PROBE_IMAGE:-arrowflight-paimon-probe:local}
+    hostname: hdfs-namenode
+    command:
+      - bash
+      - -ec
+      - |
+        if [[ ! -f /var/lib/hadoop-hdfs/name/current/VERSION ]]; then
+          "$${HADOOP_HOME}/bin/hdfs" namenode -format -nonInteractive
+        fi
+        exec "$${HADOOP_HOME}/bin/hdfs" namenode
+    volumes: *hadoop-config
+    environment: *hdfs-environment
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/hdfs-namenode/8020"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  hdfs-datanode:
+    image: ${PAIMON_PROBE_IMAGE:-arrowflight-paimon-probe:local}
+    hostname: hdfs-datanode
+    command:
+      - bash
+      - -ec
+      - |
+        mkdir -p /var/lib/hadoop-hdfs/{data,tmp,socket}
+        exec "$${HADOOP_HOME}/bin/hdfs" datanode
+    volumes: *hadoop-config
+    environment: *hdfs-environment
+    depends_on:
+      hdfs-namenode:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          bash -c '</dev/tcp/hdfs-datanode/9866' &&
+          "$${HADOOP_HOME}/bin/hdfs" dfsadmin -report -live | grep -q 'Live datanodes (1):' &&
+          "$${HADOOP_HOME}/bin/hdfs" dfsadmin -safemode get | grep -q 'Safe mode is OFF'
+      interval: 3s
+      timeout: 10s
+      retries: 30
+
+  server:
+    environment:
+      <<: *hdfs-environment
+      JAVA_TOOL_OPTIONS: -DbatchSize=2
+      PAIMON_WAREHOUSE: hdfs://hdfs-namenode:8020/paimon-warehouse
+    volumes: !override
+      - ../hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ../hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro
+    depends_on:
+      hdfs-datanode:
+        condition: service_healthy
+
+  probe:
+    environment:
+      <<: *hdfs-environment
+      PAIMON_WAREHOUSE: hdfs://hdfs-namenode:8020/paimon-warehouse
+    volumes: !override
+      - ../hadoop/core-site.xml:/opt/hadoop/etc/hadoop/core-site.xml:ro
+      - ../hadoop/hdfs-site.xml:/opt/hadoop/etc/hadoop/hdfs-site.xml:ro

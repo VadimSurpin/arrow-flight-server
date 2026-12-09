@@ -103,6 +103,12 @@
             <version>${hazelcast.version}</version>
         </dependency>
 
+        <dependency>
+            <groupId>org.apache.paimon</groupId>
+            <artifactId>paimon-bundle</artifactId>
+            <version>1.4.2</version>
+        </dependency>
+
         <!-- Hadoop Core -->
         <dependency>
             <groupId>org.apache.hadoop</groupId>

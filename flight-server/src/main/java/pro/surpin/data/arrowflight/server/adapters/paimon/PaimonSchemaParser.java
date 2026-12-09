@@ -25,9 +25,10 @@ public final class PaimonSchemaParser {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Pattern SCHEMA_FILE = Pattern.compile("schema-(\\d+)");
     private static final Pattern TIMESTAMP = Pattern.compile(
-            "TIMESTAMP(?:_WITH_LOCAL_TIME_ZONE)?\\((\\d)\\)");
+            "TIMESTAMP(?:_WITH_LOCAL_TIME_ZONE)?\\((\\d)\\)(?: WITH LOCAL TIME ZONE)?");
     private static final Pattern DECIMAL = Pattern.compile(
             "DECIMAL\\s*\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
+    private static final Pattern BINARY = Pattern.compile("(?:VAR)?BINARY\\(\\d+\\)");
     private static final Pattern CHARACTER = Pattern.compile(
             "(?:VAR)?CHAR\\s*(?:\\(\\s*(\\d+)\\s*\\))?");
 
@@ -63,19 +64,15 @@ public final class PaimonSchemaParser {
         if (!Files.isDirectory(schemaDir)) {
             throw new IOException("Paimon schema directory is missing: " + schemaDir);
         }
-        long latest = -1L;
         try (Stream<Path> files = Files.list(schemaDir)) {
-            for (Path file : files.toList()) {
-                Matcher matcher = SCHEMA_FILE.matcher(file.getFileName().toString());
-                if (matcher.matches()) {
-                    latest = Math.max(latest, Long.parseLong(matcher.group(1)));
-                }
-            }
+            return files.map(Path::getFileName)
+                    .filter(java.util.Objects::nonNull)
+                    .map(name -> SCHEMA_FILE.matcher(name.toString()))
+                    .filter(Matcher::matches)
+                    .mapToLong(match -> Long.parseLong(match.group(1)))
+                    .max()
+                    .orElseThrow(() -> new IOException("No Paimon schema file found in " + schemaDir));
         }
-        if (latest < 0L) {
-            throw new IOException("No Paimon schema file found in " + schemaDir);
-        }
-        return latest;
     }
 
     /**
@@ -143,18 +140,30 @@ public final class PaimonSchemaParser {
         }
     }
 
+    /**
+     * Maps parameterized Paimon types to Arrow.
+     *
+     * @param normalized normalized Paimon type
+     * @param column column used in the error message
+     * @return matching Arrow type
+     * @throws IOException if the type is unsupported
+     */
     private static ArrowType complexType(String normalized, String column) throws IOException {
         Matcher timestamp = TIMESTAMP.matcher(normalized);
         if (timestamp.matches()) {
             TimeUnit unit = Integer.parseInt(timestamp.group(1)) <= 3
                     ? TimeUnit.MILLISECOND : TimeUnit.MICROSECOND;
-            String zone = normalized.contains("LOCAL_TIME_ZONE") ? "UTC" : null;
+            String zone = normalized.contains("LOCAL_TIME_ZONE") || normalized.endsWith(" WITH LOCAL TIME ZONE")
+                    ? "UTC" : null;
             return new ArrowType.Timestamp(unit, zone);
         }
         Matcher decimal = DECIMAL.matcher(normalized);
         if (decimal.matches()) {
             return new ArrowType.Decimal(Integer.parseInt(decimal.group(1)),
                     Integer.parseInt(decimal.group(2)), 128);
+        }
+        if (BINARY.matcher(normalized).matches()) {
+            return ArrowType.Binary.INSTANCE;
         }
         if (CHARACTER.matcher(normalized).matches()) {
             return ArrowType.Utf8.INSTANCE;

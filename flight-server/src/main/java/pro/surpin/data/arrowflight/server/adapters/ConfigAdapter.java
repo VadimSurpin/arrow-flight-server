@@ -152,7 +152,7 @@ public class ConfigAdapter {
     }
 
     /**
-     * Reads a string config with environment variable fallback.
+     * Reads a string config with system property, environment variable, and properties fallback.
      *
      * @param key      primary config key
      * @param sysAlias secondary system property key
@@ -164,20 +164,20 @@ public class ConfigAdapter {
     private static String getStringWithEnv(String key, String sysAlias, String envName,
             String fallback, Properties props) {
         String value = System.getProperty(key);
-        if (value == null || value.isBlank()) {
-            value = props.getProperty(key);
-        }
-        if (value == null || value.isBlank()) {
+        if ((value == null || value.isBlank()) && sysAlias != null) {
             value = System.getProperty(sysAlias);
-        }
-        if (value == null || value.isBlank()) {
-            value = props.getProperty(sysAlias);
         }
         if (value == null || value.isBlank()) {
             String env = System.getenv(envName);
             if (env != null && !env.isBlank()) {
                 value = env;
             }
+        }
+        if (value == null || value.isBlank()) {
+            value = props.getProperty(key);
+        }
+        if ((value == null || value.isBlank()) && sysAlias != null) {
+            value = props.getProperty(sysAlias);
         }
         return value == null || value.isBlank() ? fallback : value.trim();
     }

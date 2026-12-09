@@ -440,11 +440,10 @@ public final class QueryPlanner {
      * Creates a single Flight endpoint that executes SQL on one server without file assignment.
      *
      * @param serverUri target server URI
-     * @param query SQL query text
+     * @param state pinned endpoint state
      * @return Flight endpoint streaming the query result
      */
-    public FlightEndpoint createQueryEndpoint(String serverUri, String query) {
-        HandleState state = HandleState.forQuery(query);
+    public FlightEndpoint createQueryEndpoint(String serverUri, HandleState state) {
         long t = LogUtil.mark();
         Location serverLoc = new Location(URI.create(serverUri));
         ByteString serverHandle = ByteString.copyFrom(

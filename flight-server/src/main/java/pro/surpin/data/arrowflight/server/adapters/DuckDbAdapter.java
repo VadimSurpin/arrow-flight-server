@@ -1,5 +1,9 @@
 package pro.surpin.data.arrowflight.server.adapters;
 
+import org.apache.arrow.c.ArrowArrayStream;
+import org.apache.arrow.c.Data;
+import org.duckdb.DuckDBConnection;
+
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -59,6 +63,7 @@ public final class DuckDbAdapter implements AutoCloseable {
     private final int batchSize;
     private final int duckDbGroups;
     private final AppConfig appConfig;
+    private final boolean hdfsPaimon;
 
     /** Keeps prepared statements bounded to one worker thread and closes evicted entries. */
     static final class StatementCache extends LinkedHashMap<String, PreparedStatement> {
@@ -98,7 +103,19 @@ public final class DuckDbAdapter implements AutoCloseable {
      * @param ioPool    shared I/O thread pool for parallel execution
      */
     public DuckDbAdapter(AppConfig appConfig, ExecutorService ioPool) {
+        this(appConfig, ioPool, false);
+    }
+
+    /**
+     * Creates a DuckDB adapter for the selected Paimon read path.
+     *
+     * @param appConfig server configuration
+     * @param ioPool I/O pool
+     * @param hdfsPaimon whether Paimon reads are supplied as Arrow input
+     */
+    public DuckDbAdapter(AppConfig appConfig, ExecutorService ioPool, boolean hdfsPaimon) {
         this.appConfig = appConfig;
+        this.hdfsPaimon = hdfsPaimon;
         this.ioPool = ioPool;
         this.batchSize = appConfig.batchSize();
         this.duckDbGroups = appConfig.duckDbGroups();
@@ -158,7 +175,7 @@ public final class DuckDbAdapter implements AutoCloseable {
                 s.execute("SET allowed_paths = ARRAY[]");
             }
             String hdfsExtension = appConfig.duckDbHdfsExtension();
-            if (hdfsExtension != null) {
+            if (hdfsExtension != null && !hdfsPaimon) {
                 s.execute("LOAD " + sqlStringLiteral(hdfsExtension));
                 LOGGER.info("node={} duckdb=hdfsExtensionLoaded path={}",
                         LogUtil.node(), hdfsExtension);
@@ -171,10 +188,19 @@ public final class DuckDbAdapter implements AutoCloseable {
                 setOptionIfPresent(s, "hdfs_domain_socket_path",
                         appConfig.duckDbHdfsDomainSocketPath());
             }
-            if ("paimon".equalsIgnoreCase(appConfig.tableFormat())) {
-                loadPaimonExtension(s);
+            if (usesNativePaimon()) {
+                loadPaimonExtension(conn, s);
             }
         }
+    }
+
+    /**
+     * Reports whether DuckDB should load its local Paimon reader.
+     *
+     * @return true for Paimon on local storage
+     */
+    private boolean usesNativePaimon() {
+        return !hdfsPaimon && "paimon".equalsIgnoreCase(appConfig.tableFormat());
     }
 
     /**
@@ -184,17 +210,17 @@ public final class DuckDbAdapter implements AutoCloseable {
      */
     private boolean paimonExtensionConfigured() {
         String path = appConfig.duckDbPaimonExtensionPath();
-        return "paimon".equalsIgnoreCase(appConfig.tableFormat())
-                && path != null && !path.isBlank();
+        return usesNativePaimon() && path != null && !path.isBlank();
     }
 
     /**
      * Loads the DuckDB Paimon extension from a configured file or the community repository.
      *
-     * @param statement JDBC statement
+     * @param connection JDBC connection used for extension installation
+     * @param statement  JDBC statement for the current connection setup
      * @throws Exception when the extension cannot be installed or loaded
      */
-    private void loadPaimonExtension(Statement statement) throws Exception {
+    private void loadPaimonExtension(Connection connection, Statement statement) throws Exception {
         String extensionPath = appConfig.duckDbPaimonExtensionPath();
         if (extensionPath != null && !extensionPath.isBlank()) {
             statement.execute("LOAD " + sqlStringLiteral(extensionPath));
@@ -205,8 +231,12 @@ public final class DuckDbAdapter implements AutoCloseable {
         try {
             statement.execute("LOAD paimon");
         } catch (Exception loadFailure) {
-            statement.execute("INSTALL paimon FROM community");
-            statement.execute("LOAD paimon");
+            LOGGER.debug("node={} duckdb=paimonLoadFailed, installing from community",
+                    LogUtil.node(), loadFailure);
+            try (Statement install = connection.createStatement()) {
+                install.execute("INSTALL paimon FROM community");
+                install.execute("LOAD paimon");
+            }
         }
         LOGGER.info("node={} duckdb=paimonExtensionLoaded source=community",
                 LogUtil.node());
@@ -298,14 +328,7 @@ public final class DuckDbAdapter implements AutoCloseable {
     public void streamSql(BufferAllocator allocator, String duckSql,
             org.apache.arrow.flight.FlightProducer.ServerStreamListener listener,
             boolean startListener) throws Exception {
-        String qid = LogUtil.qid();
-        long t = LogUtil.mark();
-        long streamStartNanos = System.nanoTime();
-        LOGGER.debug("qid={} node={} thread={} duckdb=start batchSize={} sql='{}'",
-                qid, LogUtil.node(), Thread.currentThread().getName(), batchSize, duckSql);
         Connection conn = threadConn.get();
-        long firstBatchNanos = -1;
-        long backpressureNanos = 0;
         PreparedStatement ps = stmtCache.get().computeIfAbsent(duckSql, sql -> {
             try {
                 return conn.prepareStatement(sql);
@@ -313,6 +336,55 @@ public final class DuckDbAdapter implements AutoCloseable {
                 throw new RuntimeException("Failed to prepare DuckDB statement", e);
             }
         });
+        streamPrepared(allocator, duckSql, ps, listener, startListener);
+    }
+
+    /**
+     * Streams SQL over a request-scoped Arrow source.
+     *
+     * @param allocator Arrow allocator
+     * @param view source view name
+     * @param source Arrow input
+     * @param duckSql SQL over the input
+     * @param listener Flight stream listener
+     * @throws Exception on scan or stream failure
+     */
+    public void streamArrowSql(BufferAllocator allocator, String view, ArrowReader source, String duckSql,
+            org.apache.arrow.flight.FlightProducer.ServerStreamListener listener) throws Exception {
+        DuckDBConnection conn = (DuckDBConnection) threadConn.get();
+        try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+            Data.exportArrayStream(allocator, source, stream);
+            try (AutoCloseable releaseStream = stream::release;
+                    Statement cleanup = conn.createStatement()) {
+                conn.registerArrowStream(view, stream);
+                try (AutoCloseable dropView = () -> cleanup.execute("DROP VIEW " + quoteIdentifier(view));
+                        PreparedStatement ps = conn.prepareStatement(duckSql)) {
+                    streamPrepared(allocator, duckSql, ps, listener, true);
+                }
+            }
+        }
+    }
+
+    /**
+     * Streams a prepared DuckDB query using bounded Flight backpressure.
+     *
+     * @param allocator Arrow allocator
+     * @param duckSql query for logging
+     * @param ps prepared query
+     * @param listener Flight stream listener
+     * @param startListener whether to expose the output schema
+     * @throws Exception on execution or stream failure
+     */
+    private void streamPrepared(BufferAllocator allocator, String duckSql, PreparedStatement ps,
+            org.apache.arrow.flight.FlightProducer.ServerStreamListener listener,
+            boolean startListener) throws Exception {
+        String qid = LogUtil.qid();
+        long t = LogUtil.mark();
+        long streamStartNanos = System.nanoTime();
+        LOGGER.debug("qid={} node={} thread={} duckdb=start batchSize={} sql='{}'",
+                qid, LogUtil.node(), Thread.currentThread().getName(), batchSize, duckSql);
+        long firstBatchNanos = -1;
+        long backpressureNanos = 0;
         try (org.duckdb.DuckDBResultSet drs = (org.duckdb.DuckDBResultSet) ps.executeQuery();
                 ArrowReader reader = (ArrowReader) drs.arrowExportStream(allocator, batchSize)) {
             VectorSchemaRoot duckRoot = reader.getVectorSchemaRoot();

@@ -4,6 +4,8 @@ import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.paimon.types.DataTypes;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -67,6 +69,22 @@ class PaimonSchemaParserTest {
         assertEquals(new ArrowType.Timestamp(TimeUnit.MICROSECOND, "UTC"),
                 schema.getFields().get(2).getType());
         assertEquals(ArrowType.Utf8.INSTANCE, schema.getFields().get(3).getType());
+    }
+
+    /**
+     * Verifies type names emitted by the Paimon Java API.
+     *
+     * @throws IOException if a supported type cannot be converted
+     */
+    @Tag("unit")
+    @Test
+    void parsesJavaApiTypes() throws IOException {
+        assertEquals(ArrowType.Binary.INSTANCE,
+                PaimonSchemaParser.arrowType(DataTypes.BINARY(8).asSQLString(), "payload"));
+        assertEquals(ArrowType.Binary.INSTANCE,
+                PaimonSchemaParser.arrowType(DataTypes.VARBINARY(8).asSQLString(), "payload"));
+        assertEquals(new ArrowType.Timestamp(TimeUnit.MILLISECOND, "UTC"),
+                PaimonSchemaParser.arrowType(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3).asSQLString(), "time"));
     }
 
     /** Verifies nullable defaults to true and honours an explicit false. */

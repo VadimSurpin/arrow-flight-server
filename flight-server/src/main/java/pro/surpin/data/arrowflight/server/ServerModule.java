@@ -29,6 +29,7 @@ import pro.surpin.data.arrowflight.server.adapters.FlightSqlProducer;
 import pro.surpin.data.arrowflight.server.adapters.HazelcastAdapter;
 import pro.surpin.data.arrowflight.server.adapters.ParquetAdapter;
 import pro.surpin.data.arrowflight.server.adapters.parquet.ParquetTableProvider;
+import pro.surpin.data.arrowflight.server.adapters.paimon.HdfsPaimonTableProvider;
 import pro.surpin.data.arrowflight.server.adapters.paimon.PaimonQueryPlanner;
 import pro.surpin.data.arrowflight.server.adapters.paimon.PaimonTableProvider;
 import pro.surpin.data.arrowflight.server.model.AppConfig;
@@ -204,12 +205,15 @@ public final class ServerModule {
      * Provide DuckDbAdapter singleton
      * @param config application configuration
      * @param ioPool I/O thread pool
+     * @param fs warehouse filesystem
      * @return DuckDB adapter
      */
     @Provides
     @Singleton
-    DuckDbAdapter duckDb(AppConfig config, ExecutorService ioPool) {
-        return new DuckDbAdapter(config, ioPool);
+    DuckDbAdapter duckDb(AppConfig config, ExecutorService ioPool, FileSystem fs) {
+        boolean hdfsPaimon = "paimon".equalsIgnoreCase(config.tableFormat())
+                && "hdfs".equalsIgnoreCase(fs.getUri().getScheme());
+        return new DuckDbAdapter(config, ioPool, hdfsPaimon);
     }
 
     /**
@@ -265,17 +269,20 @@ public final class ServerModule {
      * Provide PaimonQueryPlanner singleton
      * @param config server configuration
      * @param metadataService metadata service
+     * @param fs warehouse filesystem
      * @return Paimon query planner, disabled unless tableFormat is paimon
      */
     @Provides
     @Singleton
-    PaimonQueryPlanner paimonQueryPlanner(AppConfig config, MetadataService metadataService) {
+    PaimonQueryPlanner paimonQueryPlanner(AppConfig config, MetadataService metadataService, FileSystem fs) {
         String dataDir = config.dataDir();
         if (!"paimon".equalsIgnoreCase(config.tableFormat()) || dataDir == null) {
             return PaimonQueryPlanner.disabled();
         }
-        PaimonTableProvider provider = new PaimonTableProvider(
-                java.nio.file.Path.of(dataDir));
+        URI warehouse = fs.makeQualified(new Path(dataDir)).toUri();
+        TableProvider provider = "hdfs".equalsIgnoreCase(warehouse.getScheme())
+                ? new HdfsPaimonTableProvider(warehouse.toString(), fs.getConf())
+                : new PaimonTableProvider(java.nio.file.Path.of(warehouse));
         return new PaimonQueryPlanner(provider, metadataService);
     }
 

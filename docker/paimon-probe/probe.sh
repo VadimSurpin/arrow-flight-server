@@ -5,6 +5,7 @@ probe_dir=/paimon-probe
 warehouse="${PAIMON_WAREHOUSE:-/data/paimon-warehouse}"
 host="${FLIGHT_HOST:-server}"
 port="${FLIGHT_PORT:-32010}"
+app_jar="${APP_JAR:-/opt/arrowflight/app.jar}"
 
 wait_for_tcp() {
   local target_host="$1"
@@ -24,7 +25,7 @@ wait_for_tcp() {
 wait_for_tcp "${host}" "${port}" 180
 
 hadoop_cp="$("${HADOOP_HOME}/bin/hadoop" classpath --glob)"
-export CLASSPATH="${APP_JAR}:${HADOOP_CONF_DIR}:${hadoop_cp}:${SPARK_HOME}/jars/*${CLASSPATH:+:${CLASSPATH}}"
+export CLASSPATH="${app_jar}:${HADOOP_CONF_DIR}:${hadoop_cp}${CLASSPATH:+:${CLASSPATH}}"
 exec java -DduckDbWarmConnections=0 \
   -cp "${probe_dir}/classes:${CLASSPATH}" \
   PaimonFlightProbe "${warehouse}" "${host}" "${port}"
