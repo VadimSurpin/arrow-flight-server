@@ -28,13 +28,14 @@ import java.util.TreeSet;
  * @param routingTag remote routing tag
  * @param routingQueue remote routing queue
  * @param partitioning optional scan partitioning
+ * @param completeAggregationTable remote immutable table enabled for complete aggregation
  */
 public record FlightConfig(String host, int port, boolean tlsEnabled, boolean verifyServer,
                            String user, String password, String bearerToken,
                            String kerberosServicePrincipal, String columnQuote, Integer maxRetries,
                            Long connectTimeoutMs, Long retryBackoffMs, String truststoreJks,
                            String truststorePassword, String defaultSchema, String routingTag,
-                           String routingQueue, FlightPartitioning partitioning) {
+                           String routingQueue, FlightPartitioning partitioning, String completeAggregationTable) {
     static final String HOST = "flight.host";
     static final String PORT = "flight.port";
     static final String TLS_ENABLED = "flight.tls.enabled";
@@ -53,9 +54,12 @@ public record FlightConfig(String host, int port, boolean tlsEnabled, boolean ve
     static final String ROUTING_TAG = "flight.routing.tag";
     static final String ROUTING_QUEUE = "flight.routing.queue";
 
+    static final String COMPLETE_AGGREGATION_TABLE = "flight.complete-aggregation-table";
+
     private static final Set<String> KNOWN = Set.of(HOST, PORT, TLS_ENABLED, TLS_VERIFY, USER,
             PASSWORD, BEARER_TOKEN, KERBEROS_SERVICE_PRINCIPAL, COLUMN_QUOTE, MAX_RETRIES,
-            TIMEOUT_MS, BACKOFF_MS, TRUSTSTORE, TRUSTSTORE_PASSWORD, DEFAULT_SCHEMA, ROUTING_TAG, ROUTING_QUEUE);
+            TIMEOUT_MS, BACKOFF_MS, TRUSTSTORE, TRUSTSTORE_PASSWORD, DEFAULT_SCHEMA, ROUTING_TAG, ROUTING_QUEUE,
+            COMPLETE_AGGREGATION_TABLE);
 
     /**
      * Parses and validates catalog properties.
@@ -106,6 +110,10 @@ public record FlightConfig(String host, int port, boolean tlsEnabled, boolean ve
         }
         String retries = props.get(MAX_RETRIES);
         String timeout = props.get(TIMEOUT_MS);
+        String completeAggregationTable = props.getOrDefault(COMPLETE_AGGREGATION_TABLE, "").trim();
+        if (props.containsKey(COMPLETE_AGGREGATION_TABLE) && !completeAggregationTable.matches("[^.]+\\.[^.]+")) {
+            throw new IllegalArgumentException(COMPLETE_AGGREGATION_TABLE + " must specify schema.table");
+        }
         return new FlightConfig(host, port,
                 tlsEnabled,
                 verifyServer,
@@ -116,7 +124,7 @@ public record FlightConfig(String host, int port, boolean tlsEnabled, boolean ve
                 props.containsKey(BACKOFF_MS) ? nonNegative(BACKOFF_MS, props.get(BACKOFF_MS)) : null,
                 truststore, truststorePassword == null ? "" : truststorePassword, props.getOrDefault(DEFAULT_SCHEMA, ""),
                 props.getOrDefault(ROUTING_TAG, ""), props.getOrDefault(ROUTING_QUEUE, ""),
-                FlightPartitioning.fromProperties(props));
+                FlightPartitioning.fromProperties(props), completeAggregationTable);
     }
 
     /**

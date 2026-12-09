@@ -71,8 +71,8 @@ class TrinoPartialAggregationIntegrationTest {
                     + ", CASE id WHEN 0 THEN '3.4028234663852886e38'::FLOAT WHEN 1 THEN '3.4028234663852886e38'::FLOAT"
                     + " WHEN 3 THEN '-3.4028234663852886e38'::FLOAT END AS range_r"
                     + ", CASE id WHEN 0 THEN true WHEN 1 THEN false WHEN 3 THEN true END AS bool_v"
-                    + ", CASE id WHEN 0 THEN 'a ' WHEN 1 THEN 'a' WHEN 2 THEN '𝄞'"
-                    + " WHEN 3 THEN 'a ' WHEN 4 THEN 'ä' END AS text_v"
+                    + ", CASE id WHEN 0 THEN 'a ' WHEN 1 THEN 'a' WHEN 2 THEN 'рќ„ћ'"
+                    + " WHEN 3 THEN 'a ' WHEN 4 THEN 'Г¤' END AS text_v"
                     + ", CASE id WHEN 0 THEN '00000000-0000-0000-0000-000000000000'::UUID"
                     + " WHEN 1 THEN '7fffffff-ffff-ffff-ffff-ffffffffffff'::UUID"
                     + " WHEN 3 THEN '80000000-0000-0000-0000-000000000000'::UUID"
@@ -110,6 +110,13 @@ class TrinoPartialAggregationIntegrationTest {
                     + " (CASE id WHEN 0 THEN -1 WHEN 3 THEN 0 END)::DECIMAL(3,0) rounding,"
                     + " (CASE id WHEN 0 THEN 0.01 WHEN 3 THEN 0.02 END)::DECIMAL(5,2) rounding_scale"
                     + " FROM range(6) t(id)) TO '" + exact.toString().replace("'", "''") + "' (FORMAT PARQUET)");
+            Path complete = Files.createDirectories(data.resolve("test_schema/complete_count"));
+            List<String> fileRows = List.of("(1::BIGINT),(2),(2)", "(2::BIGINT),(3)", "(10::BIGINT),(11)");
+            for (int i = 0; i < fileRows.size(); i++) {
+                String file = complete.resolve("part-" + i + ".parquet").toString().replace("'", "''");
+                statement.execute("COPY (SELECT * FROM (VALUES " + fileRows.get(i) + ") t(k)) TO '"
+                        + file + "' (FORMAT PARQUET)");
+            }
         }
         writeLogicalTypeTable();
         writeRandomizedTable();
@@ -131,6 +138,12 @@ class TrinoPartialAggregationIntegrationTest {
         singleEndpoint.remove("flight.partition.table");
         singleEndpoint.remove("flight.partition.predicates");
         trino.createCatalog("single_flight", "recording_flight", singleEndpoint);
+        Map<String, String> completeCount = new java.util.HashMap<>(singleEndpoint);
+        completeCount.put("flight.complete-aggregation-table", "test_schema.complete_count");
+        trino.createCatalog("complete_flight", "recording_flight", completeCount);
+        Map<String, String> nullableCount = new java.util.HashMap<>(singleEndpoint);
+        nullableCount.put("flight.complete-aggregation-table", "test_schema.grouped");
+        trino.createCatalog("nullable_flight", "recording_flight", nullableCount);
         Map<String, String> exactEndpoints = new java.util.HashMap<>(properties);
         exactEndpoints.put("flight.partition.table", "test_schema.exact");
         trino.createCatalog("exact_flight", "recording_flight", exactEndpoints);
@@ -189,7 +202,7 @@ class TrinoPartialAggregationIntegrationTest {
                 "{\"ym\":\"interval_year_month\",\"dt\":\"interval_day_time\",\"ip\":\"ipaddress\",\"c\":\"char(4)\"}");
         long[] months = {12, -1, 0, 30, -20, 0};
         long[] millis = {1000, 1501, 0, -1500, 0, 1};
-        String[] strings = {"a", "a ", "a\u0000", "ä", "𝄞", "\uE000", null};
+        String[] strings = {"a", "a ", "a\u0000", "Г¤", "рќ„ћ", "\uE000", null};
         try (var writer = org.apache.parquet.hadoop.example.ExampleParquetWriter.builder(
                 new org.apache.hadoop.fs.Path(path.toUri())).withType(schema).withExtraMetaData(hints).build()) {
             for (int id = 0; id < strings.length; id++) {
@@ -257,6 +270,28 @@ class TrinoPartialAggregationIntegrationTest {
         assertEquals("5", id.getField(6));
         var table = stats.stream().filter(row -> row.getField(0) == null).findFirst().orElseThrow();
         assertEquals(6.0, table.getField(4));
+    }
+
+    /** Checks full grouped count across overlapping files and fallback for a key with nulls. */
+    @Test
+    void readsCompleteGroupedCounts() {
+        String sql = "SELECT k, count(*) FROM %s.test_schema.complete_count GROUP BY k ORDER BY k";
+        Session session = session(false, 4);
+        var expected = trino.execute(session, sql.formatted("single_flight"));
+        QUERIES.clear();
+        var actual = trino.execute(session, sql.formatted("complete_flight"));
+        assertEquals(expected.getTypes(), actual.getTypes());
+        assertEquals(expected.getMaterializedRows(), actual.getMaterializedRows());
+        assertEquals(3L, actual.getMaterializedRows().get(1).getField(1));
+        assertTrue(QUERIES.stream().anyMatch(query -> query.startsWith("/*+ complete_groups(k) */")), QUERIES.toString());
+
+        String plan = (String) trino.execute(session, "EXPLAIN " + sql.formatted("complete_flight")).getOnlyValue();
+        assertTrue(plan.contains("__flight_count_0"), plan);
+        assertFalse(plan.contains("Aggregate"), plan);
+
+        String nullable = "SELECT k, count(*) FROM %s.test_schema.grouped GROUP BY k ORDER BY k NULLS FIRST";
+        assertEquals(trino.execute(session, nullable.formatted("single_flight")).getMaterializedRows(),
+                trino.execute(session, nullable.formatted("nullable_flight")).getMaterializedRows());
     }
 
     /** Checks global and grouped counts across two real endpoints, including repeated and null keys. */
@@ -841,7 +876,8 @@ class TrinoPartialAggregationIntegrationTest {
                     };
                 }).when(service).read(org.mockito.ArgumentMatchers.any());
             }
-            return new FlightConnector(service, config.columnQuote(), config.partitioning(), context.getTypeManager());
+            return new FlightConnector(service, config.columnQuote(), config.partitioning(), context.getTypeManager(),
+                    config.completeAggregationTable());
         }
     }
 }

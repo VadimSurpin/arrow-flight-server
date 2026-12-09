@@ -1,21 +1,34 @@
 package pro.surpin.data.arrowflight.trino.metadata;
 
+import pro.surpin.data.arrowflight.client.query.Endpoint;
+import pro.surpin.data.arrowflight.client.query.QueryEndpoints;
 import pro.surpin.data.arrowflight.trino.client.FlightService;
+import pro.surpin.data.arrowflight.trino.config.FlightPartitioning;
+import pro.surpin.data.arrowflight.trino.read.FlightSplit;
+import pro.surpin.data.arrowflight.trino.read.FlightSplitManager;
 import pro.surpin.data.arrowflight.trino.pushdown.FlightQueries;
 
 import io.trino.spi.connector.AggregateFunction;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.Constraint;
+import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
+import org.apache.arrow.flight.CallStatus;
+import org.apache.arrow.flight.FlightRuntimeException;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -29,10 +42,14 @@ import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 /** Checks partial count contracts and aggregate scan SQL. */
 @Tag("unit")
@@ -105,6 +122,60 @@ class FlightPartialAggregationTest {
         assertTrue(metadata.applyProjection(session(true), table, List.of(), Map.of()).isEmpty());
         assertTrue(metadata.applyPartialAggregation(session(true), table, List.of(count(List.of())),
                 INPUTS, List.of(List.of(KEY)), List.of(BIGINT)).isEmpty());
+    }
+
+    /**
+     * Checks the final scan keeps the exact server plan and exposes the count as a scalar.
+     *
+     * @throws Exception if split retrieval fails
+     */
+    @Test
+    void readsFinalCountFromApprovedEndpoints() throws Exception {
+        FlightService service = mock(FlightService.class);
+        FlightMetadata metadata = new FlightMetadata(service, "", null, FlightPartitioning.NONE, "S.T");
+        String sql = "/*+ complete_groups(Key) */ SELECT Key, COUNT(*) AS __flight_count_0 FROM S.T GROUP BY Key";
+        FieldType bigint = FieldType.nullable(new ArrowType.Int(64, true));
+        Schema schema = new Schema(List.of(new Field("Key", bigint, null), new Field("__flight_count_0", bigint, null)));
+        when(service.plan(sql)).thenReturn(new QueryEndpoints(schema, new Endpoint[] {
+                new Endpoint(new URI[] {URI.create("grpc+tcp://node1:32010")}, new byte[] {1}),
+                new Endpoint(new URI[0], new byte[] {2})}));
+        var result = metadata.applyAggregation(session(false), TABLE, List.of(count(List.of())),
+                INPUTS, List.of(List.of(KEY))).orElseThrow();
+        FlightTableHandle handle = (FlightTableHandle) result.getHandle();
+        assertFalse(handle.producesPartialAggregation());
+        assertEquals(List.of(new Variable("__flight_count_0", BIGINT)), result.getProjections());
+        assertTrue(metadata.applyFilter(session(false), handle, Constraint.alwaysTrue()).isEmpty());
+        try (var source = new FlightSplitManager(service, "").getSplits(FlightTransactionHandle.INSTANCE,
+                session(false), handle, DynamicFilter.EMPTY, Constraint.alwaysTrue())) {
+            assertEquals(List.of(new FlightSplit(List.of("grpc+tcp://node1:32010"), new byte[] {1}),
+                    new FlightSplit(List.of(), new byte[] {2})), source.getNextBatch(100).get().getSplits());
+        }
+        verify(service).plan(sql);
+        verifyNoMoreInteractions(service);
+    }
+
+    /** Checks that unsupported scans are declined before requesting tickets and authorization errors propagate. */
+    @Test
+    void declinesUnsupportedCompleteCounts() {
+        FlightService service = mock(FlightService.class);
+        FlightPartitioning partitioning = FlightPartitioning.fromProperties(Map.of(
+                "flight.partition.table", "S.T", "flight.partition.predicates", "Key < 3;Key >= 3"));
+        var partitioned = new FlightMetadata(service, "", null, partitioning, "S.T");
+        var metadata = new FlightMetadata(service, "", null, FlightPartitioning.NONE, "S.T");
+        var aggregate = List.of(count(List.of()));
+        var group = List.of(List.<ColumnHandle>of(KEY));
+        assertTrue(partitioned.applyAggregation(session(false), TABLE, aggregate, INPUTS, group).isEmpty());
+        assertTrue(new FlightMetadata(service).applyAggregation(session(false), TABLE, aggregate, INPUTS, group).isEmpty());
+        assertTrue(metadata.applyAggregation(session(false), TABLE, aggregate, INPUTS, List.of(List.of())).isEmpty());
+        verifyNoInteractions(service);
+
+        String sql = "/*+ complete_groups(Key) */ SELECT Key, COUNT(*) AS __flight_count_0 FROM S.T GROUP BY Key";
+        when(service.plan(sql)).thenThrow(CallStatus.INTERNAL.toRuntimeException(),
+                CallStatus.UNAUTHORIZED.toRuntimeException());
+        assertTrue(metadata.applyAggregation(session(false), TABLE, aggregate, INPUTS, group).isEmpty());
+        var denied = assertThrows(FlightRuntimeException.class,
+                () -> metadata.applyAggregation(session(false), TABLE, aggregate, INPUTS, group));
+        assertEquals(CallStatus.UNAUTHORIZED.code(), denied.status().code());
     }
 
     /** Checks ungrouped counts and the default disabled setting. */

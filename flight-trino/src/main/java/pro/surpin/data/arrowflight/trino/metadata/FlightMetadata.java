@@ -1,6 +1,9 @@
 package pro.surpin.data.arrowflight.trino.metadata;
 
 import pro.surpin.data.arrowflight.trino.client.FlightService;
+import pro.surpin.data.arrowflight.trino.config.FlightPartitioning;
+import pro.surpin.data.arrowflight.trino.pushdown.FlightQueries;
+import pro.surpin.data.arrowflight.trino.read.FlightSplit;
 import pro.surpin.data.arrowflight.trino.type.ArrowTypes;
 import pro.surpin.data.arrowflight.trino.pushdown.FlightFilters;
 import pro.surpin.data.arrowflight.trino.pushdown.TypedExpressions;
@@ -33,6 +36,7 @@ import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.VarcharType;
 import io.trino.spi.statistics.Estimate;
 import io.trino.spi.statistics.TableStatistics;
+import org.apache.arrow.flight.FlightRuntimeException;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 
@@ -51,6 +55,8 @@ public final class FlightMetadata implements ConnectorMetadata {
     private final FlightService service;
     private final String columnQuote;
     private final io.trino.spi.type.TypeManager typeManager;
+    private final FlightPartitioning partitioning;
+    private final String completeAggregationTable;
     private final Map<String, Map<String, Schema>> tableCache = new ConcurrentHashMap<>();
 
     /**
@@ -80,9 +86,25 @@ public final class FlightMetadata implements ConnectorMetadata {
      * @param typeManager engine type manager, or null for SPI scalar types only
      */
     public FlightMetadata(FlightService service, String columnQuote, io.trino.spi.type.TypeManager typeManager) {
+        this(service, columnQuote, typeManager, FlightPartitioning.NONE, "");
+    }
+
+    /**
+     * Creates metadata with optional complete aggregation for a published immutable table.
+     *
+     * @param service Flight server access
+     * @param columnQuote identifier quote used in generated SQL
+     * @param typeManager engine type manager, or null for SPI scalar types only
+     * @param partitioning read partition settings
+     * @param completeAggregationTable qualified remote table name, or empty to disable
+     */
+    public FlightMetadata(FlightService service, String columnQuote, io.trino.spi.type.TypeManager typeManager,
+                          FlightPartitioning partitioning, String completeAggregationTable) {
         this.service = service;
         this.columnQuote = columnQuote;
         this.typeManager = typeManager;
+        this.partitioning = partitioning;
+        this.completeAggregationTable = completeAggregationTable;
     }
 
     @Override
@@ -138,7 +160,7 @@ public final class FlightMetadata implements ConnectorMetadata {
     public TableStatistics getTableStatistics(ConnectorSession session,
             ConnectorTableHandle table) {
         FlightTableHandle handle = (FlightTableHandle) table;
-        if (handle.aggregation().isPresent()) {
+        if (handle.hasAggregation()) {
             return TableStatistics.empty();
         }
         if (handle.constraint().isNone()) {
@@ -177,7 +199,7 @@ public final class FlightMetadata implements ConnectorMetadata {
             ConnectorSession session, ConnectorTableHandle table, List<ConnectorExpression> projections,
             Map<String, ColumnHandle> assignments) {
         FlightTableHandle handle = (FlightTableHandle) table;
-        if (handle.aggregation().isPresent()) {
+        if (handle.hasAggregation()) {
             return Optional.empty();
         }
         if (Boolean.TRUE.equals(session.getProperty("partial_aggregation_pushdown", Boolean.class))
@@ -254,7 +276,7 @@ public final class FlightMetadata implements ConnectorMetadata {
     public Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(
             ConnectorSession session, ConnectorTableHandle table, Constraint constraint) {
         FlightTableHandle handle = (FlightTableHandle) table;
-        if (handle.aggregation().isPresent()) {
+        if (handle.hasAggregation()) {
             return Optional.empty();
         }
         FlightFilters.Pushdown filters = FlightFilters.split(constraint.getSummary());
@@ -264,6 +286,74 @@ public final class FlightMetadata implements ConnectorMetadata {
         }
         return Optional.of(new ConstraintApplicationResult<>(handle.withConstraint(merged),
                 filters.remaining(), constraint.getExpression(), false));
+    }
+
+    @Override
+    public Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
+            ConnectorSession session, ConnectorTableHandle table, List<AggregateFunction> aggregates,
+            Map<String, ColumnHandle> assignments, List<List<ColumnHandle>> groupingSets) {
+        FlightTableHandle handle = (FlightTableHandle) table;
+        if (!completeAggregationTable.equals(handle.remoteSchema() + "." + handle.remoteTable())
+                || partitioning.appliesTo(handle.remoteSchema(), handle.remoteTable())
+                || handle.hasAggregation() || handle.constraint().isNone()
+                || aggregates.size() != 1 || groupingSets.size() != 1 || groupingSets.getFirst().size() != 1
+                || !(groupingSets.getFirst().getFirst() instanceof FlightColumnHandle group)
+                || group.expression() != null || !group.remoteName().matches("[A-Za-z_][A-Za-z0-9_]*")
+                || !(group.type() instanceof IntegerType || group.type() instanceof BigintType)) {
+            return Optional.empty();
+        }
+        AggregateFunction aggregate = aggregates.getFirst();
+        if (!aggregate.getFunctionName().equalsIgnoreCase("count") || !BigintType.BIGINT.equals(aggregate.getOutputType())
+                || !aggregate.getArguments().isEmpty() || !aggregate.getSortItems().isEmpty()
+                || aggregate.getFilter().isPresent() || aggregate.isDistinct()) {
+            return Optional.empty();
+        }
+
+        String name = group.remoteName().equalsIgnoreCase("__flight_count_0")
+                || group.name().equalsIgnoreCase("__flight_count_0") ? "__flight_count_0_" : "__flight_count_0";
+        FlightColumnHandle output = new FlightColumnHandle(name, name, BigintType.BIGINT);
+        List<FlightColumnHandle> columns = List.of(group, output);
+        List<FlightSplit> splits;
+        try {
+            var plan = service.plan(FlightQueries.completeCount(handle, group, output, columnQuote));
+            if (!matchesCompleteSchema(plan.getSchema(), columns)) {
+                return Optional.empty();
+            }
+            splits = FlightSplit.fromPlan(plan);
+        } catch (FlightRuntimeException e) {
+            // The server reports unavailable complete-group ranges as a planning error.
+            switch (e.status().code()) {
+                case INTERNAL, NOT_FOUND, UNIMPLEMENTED -> {
+                    return Optional.empty();
+                }
+                default -> throw e;
+            }
+        }
+        return Optional.of(new AggregationApplicationResult<>(handle.withCompleteAggregation(columns, splits),
+                List.of(new Variable(name, output.type())),
+                List.of(new Assignment(name, output, output.type())), Map.of(), false));
+    }
+
+    /**
+     * Checks that a complete Flight plan exposes the requested physical grouping column and final count.
+     *
+     * @param schema Flight result schema
+     * @param columns expected result columns
+     * @return whether the server matches the scan's column names and types
+     */
+    private static boolean matchesCompleteSchema(Schema schema, List<FlightColumnHandle> columns) {
+        if (schema == null || schema.getFields().size() != columns.size()) {
+            return false;
+        }
+        for (int i = 0; i < columns.size(); i++) {
+            var field = schema.getFields().get(i);
+            var column = columns.get(i);
+            if (!field.getName().equals(column.remoteName())
+                    || ArrowTypes.toTrino(field).filter(column.type()::equals).isEmpty()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -285,7 +375,7 @@ public final class FlightMetadata implements ConnectorMetadata {
             List<Type> intermediateTypes) {
         FlightTableHandle handle = (FlightTableHandle) table;
         if (!Boolean.TRUE.equals(session.getProperty("partial_aggregation_pushdown", Boolean.class))
-                || handle.aggregation().isPresent() || groupingSets.size() != 1 || aggregates.isEmpty()
+                || handle.hasAggregation() || groupingSets.size() != 1 || aggregates.isEmpty()
                 || intermediateTypes.size() != aggregates.size()) {
             return Optional.empty();
         }
@@ -439,6 +529,9 @@ public final class FlightMetadata implements ConnectorMetadata {
     List<FlightColumnHandle> columns(FlightTableHandle handle) {
         if (handle.aggregation().isPresent()) {
             return handle.aggregation().orElseThrow().outputColumns();
+        }
+        if (handle.completeSplits().isPresent()) {
+            return handle.columns().orElseThrow();
         }
         Schema schema = tables(handle.remoteSchema()).get(handle.remoteTable());
         if (schema == null) {

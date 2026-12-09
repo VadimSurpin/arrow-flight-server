@@ -27,6 +27,27 @@ public final class FlightQueries {
     }
 
     /**
+     * Requests final grouped counts from a single Flight plan.
+     *
+     * @param table input table
+     * @param group physical grouping column with a valid hint identifier
+     * @param output final count column
+     * @param columnQuote identifier quote
+     * @return SQL with the complete-groups hint
+     */
+    public static String completeCount(FlightTableHandle table, FlightColumnHandle group, FlightColumnHandle output,
+                                       String columnQuote) {
+        SqlRenderer renderer = new SqlRenderer(columnQuote);
+        String key = renderer.quoteIdentifier(group.remoteName());
+        String source = renderer.quoteIdentifier(table.remoteSchema()) + "."
+                + renderer.quoteIdentifier(table.remoteTable());
+        String where = FlightFilters.toExpr(table.constraint()).map(renderer::render).orElse(null);
+        return "/*+ complete_groups(" + group.remoteName() + ") */ SELECT " + key + ", COUNT(*) AS "
+                + renderer.quoteIdentifier(output.remoteName()) + " FROM " + source
+                + (where == null ? "" : " WHERE " + where) + " GROUP BY " + key;
+    }
+
+    /**
      * Builds a scan with an additional partition predicate.
      * @param table table handle with pushed projection and filter
      * @param columnQuote identifier quote

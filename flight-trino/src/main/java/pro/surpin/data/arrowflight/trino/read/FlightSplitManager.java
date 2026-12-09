@@ -13,10 +13,7 @@ import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedSplitSource;
-import pro.surpin.data.arrowflight.client.query.QueryEndpoints;
 
-import java.net.URI;
-import java.util.Arrays;
 import java.util.List;
 import java.util.ArrayList;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -54,6 +51,9 @@ public final class FlightSplitManager implements ConnectorSplitManager {
                                           ConnectorTableHandle table, DynamicFilter dynamicFilter,
                                           Constraint constraint) {
         FlightTableHandle handle = (FlightTableHandle) table;
+        if (handle.completeSplits().isPresent()) {
+            return new FixedSplitSource(handle.completeSplits().orElseThrow());
+        }
         if (handle.constraint().isNone()) {
             return emptyInput(handle);
         }
@@ -68,11 +68,7 @@ public final class FlightSplitManager implements ConnectorSplitManager {
         }
         List<FlightSplit> splits = new ArrayList<>();
         for (String query : queries) {
-            QueryEndpoints planned = service.plan(query);
-            Arrays.stream(planned.getEndpoints())
-                    .map(endpoint -> new FlightSplit(Arrays.stream(endpoint.getURIs()).map(URI::toString).toList(),
-                            endpoint.getTicket()))
-                    .forEach(splits::add);
+            splits.addAll(FlightSplit.fromPlan(service.plan(query)));
         }
         return splits.isEmpty() ? emptyInput(handle) : new FixedSplitSource(splits);
     }

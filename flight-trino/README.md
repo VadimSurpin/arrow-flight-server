@@ -54,6 +54,20 @@ Filtered scans have unknown estimates and contradictory constraints have zero ro
 Automatic hash partitioning falls back to a single scan retaining every native Flight
 endpoint. Explicit disjoint predicates and range bounds remain supported.
 
+### Complete grouped COUNT
+
+Set `flight.complete-aggregation-table=test_schema.orders` in the catalog to enable
+full pushdown of `COUNT(*)` grouped by one physical INTEGER or BIGINT column.
+Configure this only with a Flight server that enforces `complete_groups` and a
+published table whose files are retained unchanged at their paths throughout
+planning and execution. This is a catalog-level opt-in for one remote table.
+
+Trino asks Flight to plan one SQL query with `/*+ complete_groups(key) */` and reads
+the approved endpoints as final rows. If Flight cannot establish complete groups
+from the Parquet ranges, Trino keeps its aggregate. Tables with connector-level
+scan partitioning are ineligible. A read failure after Trino accepts the plan
+fails the query.
+
 ## Docker and launch
 
 ```sh

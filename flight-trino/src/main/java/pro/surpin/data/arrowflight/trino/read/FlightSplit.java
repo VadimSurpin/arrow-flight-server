@@ -4,6 +4,9 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import io.trino.spi.connector.ConnectorSplit;
 
+import pro.surpin.data.arrowflight.client.query.QueryEndpoints;
+
+import java.net.URI;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -45,6 +48,19 @@ public record FlightSplit(@JsonProperty("uris") List<String> uris,
      */
     public FlightSplit(List<String> uris, byte[] ticket) {
         this(uris, ticket, false);
+    }
+
+    /**
+     * Converts a Flight plan to scheduler splits without changing their endpoint tickets.
+     *
+     * @param plan planned Flight query
+     * @return one split per endpoint
+     */
+    public static List<FlightSplit> fromPlan(QueryEndpoints plan) {
+        return Arrays.stream(plan.getEndpoints())
+                .map(endpoint -> new FlightSplit(Arrays.stream(endpoint.getURIs()).map(URI::toString).toList(),
+                        endpoint.getTicket()))
+                .toList();
     }
 
     /**

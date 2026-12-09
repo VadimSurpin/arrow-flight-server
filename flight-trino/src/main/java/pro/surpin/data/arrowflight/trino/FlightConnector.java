@@ -24,6 +24,7 @@ public final class FlightConnector implements Connector {
     private final FlightService service;
     private final String columnQuote;
     private final FlightPartitioning partitioning;
+    private final String completeAggregationTable;
     private final io.trino.spi.type.TypeManager typeManager;
 
     /**
@@ -56,10 +57,25 @@ public final class FlightConnector implements Connector {
      */
     public FlightConnector(FlightService service, String columnQuote, FlightPartitioning partitioning,
                            io.trino.spi.type.TypeManager typeManager) {
+        this(service, columnQuote, partitioning, typeManager, "");
+    }
+
+    /**
+     * Creates a connector with optional complete aggregation for a published immutable table.
+     *
+     * @param service Flight server access
+     * @param columnQuote identifier quote used in generated SQL
+     * @param partitioning read partition settings
+     * @param typeManager engine type manager, or null for SPI types only
+     * @param completeAggregationTable qualified remote table name, or empty to disable
+     */
+    public FlightConnector(FlightService service, String columnQuote, FlightPartitioning partitioning,
+                           io.trino.spi.type.TypeManager typeManager, String completeAggregationTable) {
         this.service = Objects.requireNonNull(service, "service");
         this.columnQuote = Objects.requireNonNull(columnQuote, "columnQuote");
         this.partitioning = Objects.requireNonNull(partitioning, "partitioning");
         this.typeManager = typeManager;
+        this.completeAggregationTable = completeAggregationTable;
     }
 
     @Override
@@ -70,7 +86,7 @@ public final class FlightConnector implements Connector {
 
     @Override
     public ConnectorMetadata getMetadata(ConnectorSession session, ConnectorTransactionHandle transaction) {
-        return new FlightMetadata(service, columnQuote, typeManager);
+        return new FlightMetadata(service, columnQuote, typeManager, partitioning, completeAggregationTable);
     }
 
     @Override
