@@ -7,8 +7,10 @@ COPY fixture.py probe.sh /iceberg-probe/
 
 FROM eclipse-temurin:21-jdk-jammy AS probe-compiler
 COPY --from=spark-fixture /opt/arrowflight/arrow-flight-server.jar /tmp/server.jar
-COPY IcebergHdfsProbe.java /tmp/IcebergHdfsProbe.java
-RUN javac --release 21 -cp /tmp/server.jar -d /classes /tmp/IcebergHdfsProbe.java
+COPY --from=spark-fixture /opt/hadoop/share/hadoop/common/ /tmp/hadoop-common/
+COPY IcebergHdfsProbe.java IcebergFlightProbe.java /tmp/
+RUN javac --release 21 -cp '/tmp/server.jar:/tmp/hadoop-common/*' -d /classes \
+    /tmp/IcebergHdfsProbe.java /tmp/IcebergFlightProbe.java
 
 FROM spark-fixture
 COPY --from=probe-compiler /classes /iceberg-probe/classes

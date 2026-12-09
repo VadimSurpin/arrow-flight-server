@@ -3,7 +3,7 @@ set -euo pipefail
 
 probe_dir=/iceberg-probe
 fixture_file=/tmp/iceberg-probe.tsv
-run_root="hdfs://hdfs-namenode:8020/iceberg-probe/$(cat /proc/sys/kernel/random/uuid)"
+run_root="${ICEBERG_PROBE_ROOT:-hdfs://hdfs-namenode:8020/iceberg-probe/$(cat /proc/sys/kernel/random/uuid)}"
 
 "${SPARK_HOME}/bin/spark-submit" \
   --master 'local[2]' \

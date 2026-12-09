@@ -152,7 +152,15 @@ Set `FLIGHT_ICEBERG_WAREHOUSE` to the `hdfs://` warehouse of an Iceberg Hadoop c
 | `FLIGHT_ICEBERG_SCHEMA` | `iceberg_sales` | `iceberg` |
 | `FLIGHT_ICEBERG_NAMESPACE` | `sales` | Value of `FLIGHT_ICEBERG_SCHEMA` |
 
-Use qualified names such as `iceberg_sales.orders`. `GetFlightInfo` pins the metadata file, snapshot ID and table schema in one signed endpoint ticket. `DoGet` reads that snapshot through the Iceberg and Hadoop Java clients, applies position and equality deletes, and streams the visible rows through DuckDB. This supports single-table projection, `WHERE`, and `COUNT`, `SUM`, `MIN`, or `MAX` with optional `GROUP BY`. Keep the pinned metadata and snapshot files available until clients finish reading their tickets. Iceberg joins and writes are outside this read path.
+The standard Compose file forwards these variables to every Flight node. Add them to the Compose `.env` file and run `docker compose up -d --build` with your usual benchmark setup. For example, use `hdfs://hdfs-namenode:8020/iceberg-warehouse` with an existing catalog namespace. The default Parquet root in Compose is `hdfs://hdfs-namenode:8020/bench`. An empty warehouse setting disables Iceberg.
+
+Use qualified names such as `iceberg_sales.orders`. `GetFlightInfo` pins the metadata file, snapshot ID and table schema in one signed endpoint ticket. `DoGet` reads that snapshot through the Iceberg and Hadoop Java clients, applies position and equality deletes, and streams the visible rows through DuckDB. This supports single-table projection, `WHERE`, and `COUNT`, `SUM`, `MIN`, or `MAX` with optional `GROUP BY`. Iceberg queries with clauses such as `ORDER BY`, `LIMIT`, or `HAVING` return `UNIMPLEMENTED`. Keep the pinned metadata, manifests, and data and delete files available for the full interval between issuing a ticket and finishing its reads.
+
+Run the [Flight SQL probe](docker/iceberg-probe/README.md) to verify Iceberg and directory-based Parquet on disposable HDFS. The probe runs once with Iceberg enabled and again with the warehouse setting empty.
+
+```bash
+bash docker/iceberg-probe/run.sh --flight
+```
 
 For Iceberg on HDFS alongside local directory-based Parquet tables, set `DUCKDB_HDFS_EXTENSION=` in the server container. Iceberg uses the Java HDFS client. Directory-based Parquet tables on HDFS still require a `hadoopfs` build compatible with the server's DuckDB version.
 

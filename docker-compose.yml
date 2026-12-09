@@ -8,6 +8,9 @@ x-arrowflight-image: &arrowflight-image
 
 x-server-node-env: &server-node-env
   FLIGHT_DATA_DIR: "${HDFS_DATA_DIR:-hdfs://hdfs-namenode:8020/bench}"
+  FLIGHT_ICEBERG_WAREHOUSE: "${FLIGHT_ICEBERG_WAREHOUSE:-}"
+  FLIGHT_ICEBERG_SCHEMA: "${FLIGHT_ICEBERG_SCHEMA:-iceberg}"
+  FLIGHT_ICEBERG_NAMESPACE: "${FLIGHT_ICEBERG_NAMESPACE:-${FLIGHT_ICEBERG_SCHEMA:-iceberg}}"
   FLIGHT_PORT: "32010"
   # This benchmark network uses plaintext internally; production requires TLS and a token.
   FLIGHT_ALLOW_INSECURE: "true"

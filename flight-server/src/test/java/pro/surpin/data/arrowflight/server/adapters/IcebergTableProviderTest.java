@@ -27,6 +27,8 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /** Tests snapshot planning against a filesystem-backed Iceberg catalog. */
@@ -98,10 +100,42 @@ class IcebergTableProviderTest {
         }
     }
 
+    /**
+     * Rejects SQL the server cannot reproduce before planning an Iceberg scan.
+     *
+     * @throws Exception if metadata lookup fails
+     */
+    @Test
+    void rejectsUnsupportedIcebergSql() throws Exception {
+        var iceberg = mock(IcebergTableProvider.class);
+        when(iceberg.sqlSchema()).thenReturn("iceberg");
+        var unsupported = List.of(
+                "SELECT id FROM iceberg.orders ORDER BY id",
+                "SELECT id FROM iceberg.orders LIMIT 1",
+                "SELECT id FROM iceberg.orders OFFSET 1 ROWS",
+                "SELECT DISTINCT id FROM iceberg.orders",
+                "SELECT id, COUNT(*) FROM iceberg.orders GROUP BY id HAVING COUNT(*) > 1",
+                "SELECT COUNT(DISTINCT id) FROM iceberg.orders",
+                "SELECT COUNT(NULL) FROM iceberg.orders",
+                "SELECT COUNT(*) FILTER (WHERE id > 1) FROM iceberg.orders",
+                "SELECT COUNT(*) OVER () FROM iceberg.orders",
+                "SELECT *, id FROM iceberg.orders",
+                "SELECT id FROM iceberg.orders UNION ALL SELECT id FROM iceberg.orders",
+                "SELECT id FROM (SELECT id FROM iceberg.orders LIMIT 1) wrapped");
+        try (var metadata = new MetadataService(mock(ParquetAdapter.class), iceberg)) {
+            for (String query : unsupported) {
+                assertThrows(UnsupportedOperationException.class, () -> metadata.planIcebergScan(query), query);
+            }
+            verify(iceberg, never()).planScan(new TableIdentifier("iceberg", "orders"));
+        }
+    }
+
     /** Verifies opt-in configuration limits the warehouse to HDFS. */
     @Test
     void validatesWarehouseConfiguration() {
         assertNull(IcebergTableProvider.fromEnvironment(new Configuration(), Map.of()));
+        assertNull(IcebergTableProvider.fromEnvironment(new Configuration(), Map.of(
+                "FLIGHT_ICEBERG_WAREHOUSE", "", "FLIGHT_ICEBERG_SCHEMA", "iceberg", "FLIGHT_ICEBERG_NAMESPACE", "sales")));
         assertThrows(IllegalArgumentException.class, () -> IcebergTableProvider.fromEnvironment(
                 new Configuration(), Map.of("FLIGHT_ICEBERG_WAREHOUSE", "file:///warehouse")));
     }

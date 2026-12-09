@@ -1,5 +1,6 @@
 package pro.surpin.data.arrowflight.server.services;
 
+import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.FlightProducer;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.BigIntVector;
@@ -190,6 +191,11 @@ public final class ExecutionService {
     public void readIceberg(BufferAllocator allocator, String query, TableScanState scan,
             FlightProducer.ServerStreamListener listener, ExecutionPathTracker pathTracker,
             RuntimeFilters runtimeFilters) throws Exception {
+        try {
+            ParquetQueryParser.validateIcebergQuery(query);
+        } catch (UnsupportedOperationException e) {
+            throw CallStatus.UNIMPLEMENTED.withDescription(e.getMessage()).withCause(e).toRuntimeException();
+        }
         ParquetQueryParser parsed = ParquetQueryParser.parse(query);
         String view = "iceberg_rows_" + java.util.UUID.randomUUID().toString().replace("-", "");
         String duckSql = DuckDbAdapter.buildArrowSql(parsed, DuckDbAdapter.quoteIdentifier(view));

@@ -1,7 +1,8 @@
 #!/bin/bash
 set -e
 
-DUCKDB_HDFS_VERSION=${DUCKDB_HDFS_VERSION:-1.4.1}
+DUCKDB_HDFS_VERSION=${DUCKDB_HDFS_VERSION:-1.5.6}
+HADOOPFS_SOURCE_TAG=v1.4.1
 INSTALL_DIR="/opt/duckdb-extensions"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -35,21 +36,31 @@ rm -rf /tmp/libhdfs3
 
 # 2. Build DuckDB HDFS extension
 echo "==> Cloning duckdb-hdfs repository..."
-git clone --depth 1 --branch "v${DUCKDB_HDFS_VERSION}" https://github.com/vincent-chang/duckdb-hdfs.git /duckdb-hdfs
-cd /duckdb-hdfs
+git clone --depth 1 --branch "${HADOOPFS_SOURCE_TAG}" https://github.com/vincent-chang/duckdb-hdfs.git /duckdb-hdfs
 
-# CRITICAL: Initialize submodules and explicitly checkout the matching DuckDB version
-# This prevents ABI mismatches between the extension and the DuckDB core
-echo "==> Syncing DuckDB core to version v${DUCKDB_HDFS_VERSION}..."
-git submodule update --init --depth 1 duckdb extension-ci-tools
-cd duckdb
-git fetch --depth 1 origin tag "v${DUCKDB_HDFS_VERSION}" 2>/dev/null || true
-git checkout "v${DUCKDB_HDFS_VERSION}" 2>/dev/null || true
-cd /duckdb-hdfs
+# Compile the C++ extension against the same core version as the JDBC runtime.
+echo "==> Downloading DuckDB core v${DUCKDB_HDFS_VERSION}..."
+mkdir -p /duckdb-hdfs/duckdb
+curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 600 \
+    "https://codeload.github.com/duckdb/duckdb/tar.gz/refs/tags/v${DUCKDB_HDFS_VERSION}" \
+    -o /tmp/duckdb-source.tar.gz
+tar -xzf /tmp/duckdb-source.tar.gz --strip-components=1 -C /duckdb-hdfs/duckdb
+rm /tmp/duckdb-source.tar.gz
 
-echo "==> Running DuckDB build..."
-export USE_NINJA=1
-make -j"$(nproc)" release
+echo "==> Building the loadable hadoopfs extension..."
+cd /duckdb-hdfs
+cmake -S duckdb -B build/release -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    "-DOVERRIDE_GIT_DESCRIBE=v${DUCKDB_HDFS_VERSION}" \
+    -DBUILD_EXTENSIONS_ONLY=OFF \
+    -DBUILD_UNITTESTS=OFF \
+    -DBUILD_SHELL=OFF \
+    -DDISABLE_BUILTIN_EXTENSIONS=ON \
+    -DENABLE_JEMALLOC=OFF \
+    -DEXTENSION_STATIC_BUILD=ON \
+    -DDUCKDB_EXTENSION_CONFIGS=/duckdb-hdfs/extension_config.cmake \
+    '-DSKIP_EXTENSIONS=autocomplete;core_functions;icu;json;parquet'
+cmake --build build/release --target hadoopfs_loadable_extension --parallel "${DUCKDB_HDFS_BUILD_JOBS:-2}"
 
 # 3. Diagnostics and Installation
 echo "==> Build completed. Checking output..."

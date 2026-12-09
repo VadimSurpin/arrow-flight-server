@@ -6,6 +6,8 @@ import org.apache.spark.sql.SparkSession;
 import org.junit.jupiter.api.*;
 
 import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
@@ -28,11 +30,22 @@ class SparkJoinIntegrationTest {
     private static String host;
     private static int port;
 
+    /**
+     * Starts Spark and the Flight server using the server module's sample tables.
+     *
+     * @throws Exception if starting the server fails
+     */
     @BeforeAll
     static void startServerAndSpark() throws Exception {
         injectSparkUser(System.getProperty("user.name", "root"));
 
-        helper = TestFlightServerHelper.builder().start();
+        Path dataDir = Path.of("flight-server", "src", "test", "resources", "test_db");
+        if (!Files.isDirectory(dataDir)) {
+            dataDir = Path.of("..").resolve(dataDir);
+        }
+        helper = TestFlightServerHelper.builder()
+                .dataDir(dataDir.toAbsolutePath().normalize().toString())
+                .start();
 
         host = "localhost";
         port = helper.location.getUri().getPort();

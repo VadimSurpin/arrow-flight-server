@@ -179,6 +179,7 @@ public final class MetadataService implements Closeable {
         if (!isIcebergSchema(parsed.schema)) {
             return Optional.empty();
         }
+        ParquetQueryParser.validateIcebergQuery(query);
         return Optional.of(iceberg.planScan(new TableIdentifier(parsed.schema, parsed.table)));
     }
 

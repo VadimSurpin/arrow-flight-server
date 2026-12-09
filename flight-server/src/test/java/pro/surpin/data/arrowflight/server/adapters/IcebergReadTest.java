@@ -1,6 +1,8 @@
 package pro.surpin.data.arrowflight.server.adapters;
 
 import org.apache.arrow.flight.FlightProducer;
+import org.apache.arrow.flight.FlightRuntimeException;
+import org.apache.arrow.flight.FlightStatusCode;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -88,8 +90,12 @@ class IcebergReadTest {
             assertEquals(List.of(5.0), read(allocator, runtime, pin(metadata, "SELECT SUM(id) FROM iceberg.orders")));
             String grouped = "SELECT COUNT(*) AS total, id FROM iceberg.orders GROUP BY id";
             assertEquals(List.of(1L, 1L), read(allocator, runtime, pin(metadata, grouped)));
-            String aliased = "SELECT id AS order_key FROM iceberg.orders";
+            String aliased = "SELECT id AS \"limit\" FROM iceberg.orders";
             assertEquals(List.of(1L, 4L), read(allocator, runtime, pin(metadata, aliased)));
+            var oldUnsupported = assertThrows(FlightRuntimeException.class, () -> runtime.readIceberg(
+                    allocator, ALL + " LIMIT 1", latest.tableScan(), mock(FlightProducer.ServerStreamListener.class),
+                    new ExecutionPathTracker(), RuntimeFilters.NONE));
+            assertEquals(FlightStatusCode.UNIMPLEMENTED, oldUnsupported.status().code());
 
             table.updateSchema().renameColumn("id", "order_id").commit();
             assertEquals(List.of(4L), read(allocator, runtime,

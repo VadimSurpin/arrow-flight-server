@@ -32,11 +32,12 @@ def main(run_root, fixture_file):
     spark.sparkContext.setLogLevel("WARN")
     try:
         seed = spark.createDataFrame([(1,), (2,)], "id BIGINT").coalesce(1)
-        control = f"{run_root}/control"
+        control = f"{run_root}/parquet/control/orders"
         seed.write.parquet(control)
         (control_file,) = spark.read.parquet(control).inputFiles()
 
         spark.sql("CREATE NAMESPACE probe.sales")
+        spark.sql("CREATE TABLE probe.sales.empty_orders (id BIGINT) USING iceberg TBLPROPERTIES ('format-version'='2')")
         spark.sql(
             f"CREATE TABLE {TABLE} (id BIGINT) USING iceberg "
             "TBLPROPERTIES ('format-version'='2', 'write.format.default'='parquet', "

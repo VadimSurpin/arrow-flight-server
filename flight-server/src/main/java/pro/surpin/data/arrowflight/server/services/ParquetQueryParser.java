@@ -5,6 +5,7 @@ import org.jooq.conf.ParseNameCase;
 import org.jooq.conf.RenderQuotedNames;
 import org.jooq.conf.Settings;
 import org.jooq.impl.DSL;
+import org.jooq.impl.QOM;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -200,6 +201,89 @@ public class ParquetQueryParser {
             LOGGER.error("Error parsing SQL query", e);
             throw new RuntimeException("Invalid SQL query: " + query, e);
         }
+    }
+
+    /**
+     * Checks whether an Iceberg query can be reproduced by the SQL builder.
+     *
+     * @param query original SQL query
+     * @throws UnsupportedOperationException if the builder would change the query
+     */
+    static void validateIcebergQuery(String query) {
+        DSLContext context = DSL.using(SQLDialect.DEFAULT);
+        if (!(context.parser().parseQuery(query) instanceof Select<?> select)) {
+            throw unsupportedIcebergSql("statement type");
+        }
+        if (!select.$orderBy().isEmpty()) {
+            throw unsupportedIcebergSql("ORDER BY");
+        }
+        if (select.$limit() != null || select.$offset() != null) {
+            throw unsupportedIcebergSql("LIMIT/OFFSET");
+        }
+        if (select.$distinct() || !select.$distinctOn().isEmpty()) {
+            throw unsupportedIcebergSql("DISTINCT");
+        }
+        if (select.$having() != null || select.$qualify() != null || !select.$window().isEmpty()) {
+            throw unsupportedIcebergSql("HAVING or window clauses");
+        }
+        if (select.$with() != null || select.$intoTable() != null || select.$groupByDistinct()) {
+            throw unsupportedIcebergSql("WITH, INTO, or GROUP BY DISTINCT");
+        }
+
+        for (SelectFieldOrAsterisk item : select.$select()) {
+            validateIcebergProjection(item, select.$select().size());
+        }
+
+        VisitListener listener = VisitListener.onClauseStart(visit -> {
+            switch (visit.clause()) {
+                case SELECT_UNION, SELECT_UNION_ALL, SELECT_INTERSECT, SELECT_INTERSECT_ALL,
+                        SELECT_EXCEPT, SELECT_EXCEPT_ALL -> throw unsupportedIcebergSql("set operations");
+                case SELECT -> {
+                    if (visit.clausesLength() > 1) {
+                        throw unsupportedIcebergSql("subqueries");
+                    }
+                }
+                default -> { }
+            }
+        });
+        DSL.using(context.configuration().deriveAppending(listener)).render(select);
+    }
+
+    /**
+     * Checks projection features that the Iceberg SQL builder cannot reproduce.
+     *
+     * @param item projection item
+     * @param projections number of projection items
+     * @throws UnsupportedOperationException if a projection would change meaning
+     */
+    private static void validateIcebergProjection(SelectFieldOrAsterisk item, int projections) {
+        SelectFieldOrAsterisk expression = item instanceof QOM.FieldAlias<?> alias ? alias.$field() : item;
+        if (expression instanceof QualifiedAsterisk
+                || expression instanceof Asterisk star && (projections > 1 || !star.$except().isEmpty())) {
+            throw unsupportedIcebergSql("qualified, mixed, or modified wildcard projections");
+        }
+        if (expression instanceof QOM.WindowFunction<?, ?> window && (window.$windowName() != null
+                || window.$windowDefinition() != null || window.$windowSpecification() != null)) {
+            throw unsupportedIcebergSql("window functions");
+        }
+        if (expression instanceof QOM.AggregateFunction<?, ?> aggregate && aggregate.$filterWhere() != null) {
+            throw unsupportedIcebergSql("aggregate FILTER");
+        }
+        if (expression instanceof QOM.Count count && (count.$distinct()
+                || count.$field() instanceof Param<?> param && param.getValue() == null)
+                || expression instanceof QOM.Sum sum && sum.$distinct()) {
+            throw unsupportedIcebergSql("aggregate DISTINCT or COUNT(NULL)");
+        }
+    }
+
+    /**
+     * Reports an Iceberg SQL feature outside the supported subset.
+     *
+     * @param feature unsupported feature
+     * @return exception mapped to a Flight status by the producer
+     */
+    private static UnsupportedOperationException unsupportedIcebergSql(String feature) {
+        return new UnsupportedOperationException("Iceberg SQL does not support " + feature);
     }
 
     /**

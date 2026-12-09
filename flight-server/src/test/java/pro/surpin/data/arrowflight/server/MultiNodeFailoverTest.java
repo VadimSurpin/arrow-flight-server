@@ -58,22 +58,26 @@ class MultiNodeFailoverTest {
                 "Should have endpoints on at least one server");
     }
 
+    /**
+     * Excludes a stale node and simulates its complete recovery for the next query.
+     *
+     * @throws Exception if the node cannot publish its file inventory
+     */
     @Test @Order(4)
     void staleHeartbeatServerIsExcluded() throws Exception {
         IMap<String, Long> registry = helper.hazelcastAdapter.serverRegistry();
         IMap<String, Long> heartbeats = helper.hazelcastAdapter.serverHeartbeats();
         String selfUri = helper.location.getUri().toString();
 
-        long now = System.currentTimeMillis();
-        heartbeats.put(selfUri, now - 120_000);
-
-        // Cluster filters out servers with heartbeat older than threshold
-        Set<String> live = helper.clusterService.filterLiveServers(Set.of(selfUri));
-        assertTrue(live.isEmpty(), "Server with stale heartbeat should be excluded");
-
-        // Simulate the node's registration and heartbeat after recovery.
-        registry.put(selfUri, 0L);
-        heartbeats.put(selfUri, now);
+        heartbeats.put(selfUri, System.currentTimeMillis() - 120_000);
+        try {
+            Set<String> live = helper.clusterService.filterLiveServers(Set.of(selfUri));
+            assertTrue(live.isEmpty(), "Server with stale heartbeat should be excluded");
+        } finally {
+            helper.clusterService.registerLocalFiles(helper.parquetAdapter.localFileInventory());
+            heartbeats.put(selfUri, System.currentTimeMillis());
+            registry.put(selfUri, 0L);
+        }
     }
 
     @Test @Order(5)

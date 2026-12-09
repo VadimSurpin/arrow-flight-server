@@ -1,0 +1,24 @@
+name: arrowflight-iceberg-flight
+
+services:
+  flight:
+    image: ${FLIGHT_RUNTIME_IMAGE:-arrowflight-iceberg-runtime:local}
+    command: ["server"]
+    environment:
+      FLIGHT_ALLOW_INSECURE: "true"
+      FLIGHT_HOSTS: flight
+      FLIGHT_LOCALHOST: flight
+      FLIGHT_LOCAL_STORAGE_HOST: hdfs-datanode
+      FLIGHT_DATA_DIR: ${ICEBERG_PROBE_ROOT:-hdfs://hdfs-namenode:8020/iceberg-flight-probe}/parquet
+      FLIGHT_ICEBERG_WAREHOUSE: "${FLIGHT_ICEBERG_WAREHOUSE:-}"
+      FLIGHT_ICEBERG_SCHEMA: iceberg
+      FLIGHT_ICEBERG_NAMESPACE: sales
+      JAVA_OPTS: "-Xmx512m -DduckDbThreads=2 -DduckDbWarmConnections=1"
+    depends_on:
+      hdfs-datanode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/flight/32010"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
