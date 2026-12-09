@@ -111,11 +111,14 @@ class TrinoPartialAggregationIntegrationTest {
                     + " (CASE id WHEN 0 THEN 0.01 WHEN 3 THEN 0.02 END)::DECIMAL(5,2) rounding_scale"
                     + " FROM range(6) t(id)) TO '" + exact.toString().replace("'", "''") + "' (FORMAT PARQUET)");
             Path complete = Files.createDirectories(data.resolve("test_schema/complete_count"));
-            List<String> fileRows = List.of("(1::BIGINT),(2),(2)", "(2::BIGINT),(3)", "(10::BIGINT),(11)");
+            List<String> fileRows = List.of("(1::BIGINT, 7::INTEGER), (2, 10), (2, NULL)",
+                    "(2::BIGINT, 20::INTEGER), (3, NULL)", "(10::BIGINT, 2::INTEGER), (11, 3)");
             for (int i = 0; i < fileRows.size(); i++) {
                 String file = complete.resolve("part-" + i + ".parquet").toString().replace("'", "''");
-                statement.execute("COPY (SELECT * FROM (VALUES " + fileRows.get(i) + ") t(k)) TO '"
-                        + file + "' (FORMAT PARQUET)");
+                statement.execute("COPY (SELECT *, CAST(v AS FLOAT) AS r, "
+                        + "CASE k WHEN 10 THEN 'NaN'::DOUBLE WHEN 11 THEN 'Infinity'::DOUBLE ELSE v::DOUBLE END d, "
+                        + "CASE WHEN k = 2 AND v = 10 THEN 9223372036854775807::BIGINT ELSE v::BIGINT END b "
+                        + "FROM (VALUES " + fileRows.get(i) + ") t(k,v)) TO '" + file + "' (FORMAT PARQUET)");
             }
         }
         writeLogicalTypeTable();
@@ -287,11 +290,56 @@ class TrinoPartialAggregationIntegrationTest {
 
         String plan = (String) trino.execute(session, "EXPLAIN " + sql.formatted("complete_flight")).getOnlyValue();
         assertTrue(plan.contains("__flight_count_0"), plan);
-        assertFalse(plan.contains("Aggregate"), plan);
+        assertFalse(plan.contains("Aggregate["), plan);
 
         String nullable = "SELECT k, count(*) FROM %s.test_schema.grouped GROUP BY k ORDER BY k NULLS FIRST";
         assertEquals(trino.execute(session, nullable.formatted("single_flight")).getMaterializedRows(),
                 trino.execute(session, nullable.formatted("nullable_flight")).getMaterializedRows());
+    }
+
+    /** Compares final grouped numeric results, NULL counts and native fallback against Trino. */
+    @Test
+    void readsCompleteGroupedNumericAggregates() {
+        Session session = session(false, 4);
+        String sql = "SELECT k, count(*), count(v), min(v), max(v), sum(r), avg(r), "
+                + "sum(d), avg(d), min(d) FROM %s.test_schema.complete_count%s GROUP BY k ORDER BY k";
+        for (String where : List.of("", " WHERE k < 0")) {
+            var expected = trino.execute(session, sql.formatted("single_flight", where));
+            QUERIES.clear();
+            var actual = trino.execute(session, sql.formatted("complete_flight", where));
+            assertEquals(expected.getTypes(), actual.getTypes());
+            assertEquals(expected.getMaterializedRows(), actual.getMaterializedRows());
+            if (where.isEmpty()) {
+                var overlap = actual.getMaterializedRows().get(1);
+                assertEquals(3L, overlap.getField(1));
+                assertEquals(2L, overlap.getField(2));
+                var allNull = actual.getMaterializedRows().get(2);
+                assertEquals(1L, allNull.getField(1));
+                assertEquals(0L, allNull.getField(2));
+                for (int field = 3; field < actual.getTypes().size(); field++) {
+                    assertNull(allNull.getField(field));
+                }
+                assertTrue(QUERIES.stream().anyMatch(query -> query.startsWith("/*+ complete_groups(k) */")
+                        && query.contains("COUNT(v)") && query.contains("__flight_avg_")), QUERIES.toString());
+            }
+        }
+        String plan = (String) trino.execute(session, "EXPLAIN " + sql.formatted("complete_flight", "")).getOnlyValue();
+        assertTrue(plan.contains("__flight_sum_"), plan);
+        assertFalse(plan.contains("Aggregate["), plan);
+
+        String mixed = "SELECT k, count(*), max(d) FROM %s.test_schema.complete_count GROUP BY k ORDER BY k";
+        var expectedMixed = trino.execute(session, mixed.formatted("single_flight")).getMaterializedRows();
+        QUERIES.clear();
+        assertEquals(expectedMixed, trino.execute(session, mixed.formatted("complete_flight")).getMaterializedRows());
+        assertTrue(QUERIES.stream().noneMatch(query -> query.startsWith("/*+ complete_groups")), QUERIES.toString());
+
+        String overflow = "SELECT k, sum(b) FROM %s.test_schema.complete_count GROUP BY k";
+        for (String catalog : List.of("single_flight", "complete_flight")) {
+            assertThrows(RuntimeException.class, () -> trino.execute(session, overflow.formatted(catalog)));
+        }
+        String overflowPlan = (String) trino.execute(session, "EXPLAIN " + overflow.formatted("complete_flight"))
+                .getOnlyValue();
+        assertTrue(overflowPlan.contains("Aggregate["), overflowPlan);
     }
 
     /** Checks global and grouped counts across two real endpoints, including repeated and null keys. */

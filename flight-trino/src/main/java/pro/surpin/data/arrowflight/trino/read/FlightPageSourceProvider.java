@@ -38,7 +38,7 @@ public final class FlightPageSourceProvider implements ConnectorPageSourceProvid
                                                 List<ColumnHandle> columns, DynamicFilter dynamicFilter) {
         List<FlightColumnHandle> flightColumns = columns.stream().map(FlightColumnHandle.class::cast).toList();
         if (((FlightSplit) split).emptyAggregation()) {
-            if (!(table instanceof FlightTableHandle handle) || handle.aggregation().isEmpty()
+            if (!(table instanceof FlightTableHandle handle) || !handle.producesPartialAggregation()
                     || !handle.aggregation().orElseThrow().groupingColumns().isEmpty()
                     || !handle.aggregation().orElseThrow().outputColumns().containsAll(flightColumns)) {
                 throw new IllegalArgumentException("Empty aggregation split requires a global partial aggregate scan");
@@ -52,6 +52,7 @@ public final class FlightPageSourceProvider implements ConnectorPageSourceProvid
         List<AggregateSpec> aggregates = table instanceof FlightTableHandle handle
                 ? handle.aggregation().map(aggregation -> aggregation.aggregates()).orElse(List.of())
                 : List.of();
-        return new FlightPageSource(service.read((FlightSplit) split), flightColumns, aggregates);
+        boolean complete = table instanceof FlightTableHandle handle && handle.completeSplits().isPresent();
+        return new FlightPageSource(service.read((FlightSplit) split), flightColumns, aggregates, complete);
     }
 }

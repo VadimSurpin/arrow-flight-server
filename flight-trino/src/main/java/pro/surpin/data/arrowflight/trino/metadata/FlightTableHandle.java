@@ -20,7 +20,7 @@ import java.util.Optional;
  * @param remoteTable table name on the Flight server
  * @param constraint filter pushed into the scan
  * @param columns projected columns, or empty when every column is read
- * @param aggregation optional partial aggregation
+ * @param aggregation optional aggregate contracts
  * @param completeSplits planned endpoints returning final aggregate values
  */
 public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName schemaTableName,
@@ -39,7 +39,7 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      * @param remoteTable remote table name
      * @param constraint pushed filter
      * @param columns projected columns
-     * @param aggregation optional partial aggregation
+     * @param aggregation optional aggregate contracts
      * @param completeSplits planned endpoints returning final aggregate values
      */
     @JsonCreator
@@ -51,7 +51,7 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
         columns = Objects.requireNonNull(columns, "columns").map(List::copyOf);
         aggregation = Objects.requireNonNull(aggregation, "aggregation");
         completeSplits = completeSplits == null ? Optional.empty() : completeSplits.map(List::copyOf);
-        if (completeSplits.isPresent() && (aggregation.isPresent() || columns.isEmpty())) {
+        if (completeSplits.isPresent() && columns.isEmpty()) {
             throw new IllegalArgumentException("Complete aggregation requires final output columns");
         }
     }
@@ -113,13 +113,15 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
     /**
      * Returns a scan that reads final aggregate rows from the approved Flight plan.
      *
+     * @param contracts aggregate expressions used by Flight
      * @param outputs final result columns
      * @param splits endpoints from the same complete-groups plan
      * @return complete aggregation handle
      */
-    public FlightTableHandle withCompleteAggregation(List<FlightColumnHandle> outputs, List<FlightSplit> splits) {
+    public FlightTableHandle withCompleteAggregation(FlightAggregation contracts, List<FlightColumnHandle> outputs,
+                                                      List<FlightSplit> splits) {
         return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, constraint,
-                Optional.of(outputs), Optional.empty(), Optional.of(splits));
+                Optional.of(outputs), Optional.of(contracts), Optional.of(splits));
     }
 
     /**
@@ -137,6 +139,6 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      * @return whether partial aggregation was applied
      */
     public boolean producesPartialAggregation() {
-        return aggregation.isPresent();
+        return aggregation.isPresent() && completeSplits.isEmpty();
     }
 }

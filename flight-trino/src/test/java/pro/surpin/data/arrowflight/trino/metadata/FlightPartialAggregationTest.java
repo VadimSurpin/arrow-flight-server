@@ -178,6 +178,30 @@ class FlightPartialAggregationTest {
         assertEquals(CallStatus.UNAUTHORIZED.code(), denied.status().code());
     }
 
+    /** Checks that an integral SUM is accepted only with a safe upper bound on the number of additions. */
+    @Test
+    void boundsIntegralSumBeforeAcceptingCompletePlan() {
+        FlightService service = mock(FlightService.class);
+        FlightMetadata metadata = new FlightMetadata(service, "", null, FlightPartitioning.NONE, "S.T");
+        var input = new FlightColumnHandle("v", "V", io.trino.spi.type.IntegerType.INTEGER);
+        var aggregate = new AggregateFunction("sum", BIGINT, List.of(new Variable("v", input.type())),
+                List.of(), false, Optional.empty());
+        var assignments = Map.<String, ColumnHandle>of("v", input);
+        var groups = List.of(List.<ColumnHandle>of(KEY));
+        String sql = "/*+ complete_groups(Key) */ SELECT Key, SUM(CAST(V AS DECIMAL(19, 0))) AS __flight_sum_0"
+                + " FROM S.T GROUP BY Key";
+        Schema schema = new Schema(List.of(new Field("Key", FieldType.nullable(new ArrowType.Int(64, true)), null),
+                new Field("__flight_sum_0", FieldType.nullable(new ArrowType.Decimal(29, 0, 128)), null)));
+        long limit = Long.MAX_VALUE / (1L << 31);
+        Endpoint[] endpoints = {new Endpoint(new URI[0], new byte[] {1})};
+        when(service.plan(sql)).thenReturn(new QueryEndpoints(schema, endpoints, 0, -1),
+                new QueryEndpoints(schema, endpoints, 0, limit + 1), new QueryEndpoints(schema, endpoints, 0, limit));
+        assertTrue(metadata.applyAggregation(session(false), TABLE, List.of(aggregate), assignments, groups).isEmpty());
+        assertTrue(metadata.applyAggregation(session(false), TABLE, List.of(aggregate), assignments, groups).isEmpty());
+        var result = metadata.applyAggregation(session(false), TABLE, List.of(aggregate), assignments, groups).orElseThrow();
+        assertEquals(List.of(new Variable("__flight_sum_0", BIGINT)), result.getProjections());
+    }
+
     /** Checks ungrouped counts and the default disabled setting. */
     @Test
     void buildsGlobalCountOnlyWhenEnabled() {

@@ -152,6 +152,27 @@ public record AggregateSpec(@JsonProperty("function") Function function,
     }
 
     /**
+     * Checks that any order of additions for a complete integral SUM fits in a Trino BIGINT.
+     *
+     * @param inputRows total Parquet footer rows for the approved plan, or negative when unavailable
+     * @return whether the full plan preserves checked integer addition
+     */
+    public boolean safeCompleteSum(long inputRows) {
+        if (function != Function.SUM || !resultType().equals(BIGINT)) {
+            return true;
+        }
+        Type type = input.orElseThrow().type();
+        // Each group and intermediate subtotal can consume at most all rows of the plan.
+        long maximumRows = switch (type.getTypeSignature().getBase()) {
+            case "tinyint" -> Long.MAX_VALUE / 128;
+            case "smallint" -> Long.MAX_VALUE / 32_768;
+            case "integer" -> Long.MAX_VALUE / (1L << 31);
+            default -> 1;
+        };
+        return inputRows >= 0 && inputRows <= maximumRows;
+    }
+
+    /**
      * Returns the state assembly strategy.
      *
      * @return native state format

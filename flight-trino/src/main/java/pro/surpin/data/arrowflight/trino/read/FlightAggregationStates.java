@@ -7,6 +7,7 @@ import pro.surpin.data.arrowflight.trino.type.ArrowTypes;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.RowType;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.Float8Vector;
@@ -56,6 +57,54 @@ final class FlightAggregationStates {
             case DECIMAL_SUM, DECIMAL_AVERAGE -> decimal(specification, batch, value);
             case NEGATED_EXTREMUM -> negateExtremum(specification, value, batch.getRowCount());
         };
+    }
+
+    /**
+     * Converts one whole group's aggregate inputs into its final SQL value.
+     *
+     * @param specification aggregate contract
+     * @param batch current Arrow batch
+     * @return final result block
+     */
+    static Block readFinal(AggregateSpec specification, VectorSchemaRoot batch) {
+        Block values = read(specification, batch);
+        var type = specification.resultType();
+        if (type.equals(specification.output().type())) {
+            return values;
+        }
+        var result = type.createBlockBuilder(null, batch.getRowCount());
+        if (specification.stateFormat() == AggregateSpec.StateFormat.AVERAGE
+                || specification.stateFormat() == AggregateSpec.StateFormat.REAL_AVERAGE) {
+            var stateType = (RowType) specification.output().type();
+            boolean real = type.equals(REAL);
+            int countIndex = real ? 0 : 1;
+            for (int row = 0; row < batch.getRowCount(); row++) {
+                var state = stateType.getObject(values, row);
+                int position = state.getRawIndex();
+                long count = BIGINT.getLong(state.getRawFieldBlock(countIndex), position);
+                if (count == 0) {
+                    result.appendNull();
+                    continue;
+                }
+                double average = DOUBLE.getDouble(state.getRawFieldBlock(1 - countIndex), position) / count;
+                if (real) {
+                    REAL.writeLong(result, Float.floatToRawIntBits((float) average));
+                } else {
+                    DOUBLE.writeDouble(result, average);
+                }
+            }
+        } else if (specification.function() == AggregateSpec.Function.SUM && type.equals(REAL)) {
+            for (int row = 0; row < batch.getRowCount(); row++) {
+                if (values.isNull(row)) {
+                    result.appendNull();
+                } else {
+                    REAL.writeLong(result, Float.floatToRawIntBits((float) DOUBLE.getDouble(values, row)));
+                }
+            }
+        } else {
+            throw new IllegalStateException("Unsupported final Flight aggregate " + specification.function());
+        }
+        return result.build();
     }
 
     /**

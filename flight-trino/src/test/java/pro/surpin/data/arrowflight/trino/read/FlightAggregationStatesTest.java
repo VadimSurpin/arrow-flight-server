@@ -89,6 +89,64 @@ class FlightAggregationStatesTest {
         }
     }
 
+    /** Checks full AVG yields scalar results, including NULL, NaN and infinity. */
+    @Test
+    void finishesCompleteAverages() {
+        try (var allocator = new RootAllocator();
+             var sums = new Float8Vector("state_sum", allocator);
+             var counts = new BigIntVector("state_count", allocator)) {
+            sums.allocateNew(4);
+            counts.allocateNew(4);
+            sums.set(0, 30.0);
+            sums.setNull(1);
+            sums.set(2, Double.NaN);
+            sums.set(3, Double.POSITIVE_INFINITY);
+            counts.set(0, 2L);
+            counts.set(1, 0L);
+            counts.set(2, 1L);
+            counts.set(3, 2L);
+            sums.setValueCount(4);
+            counts.setValueCount(4);
+            try (var root = VectorSchemaRoot.of(sums, counts)) {
+                root.setRowCount(4);
+                var doubles = FlightAggregationStates.readFinal(specification(AggregateSpec.Function.AVG), root);
+                assertEquals(15.0, DOUBLE.getDouble(doubles, 0));
+                assertTrue(doubles.isNull(1));
+                assertTrue(Double.isNaN(DOUBLE.getDouble(doubles, 2)));
+                assertEquals(Double.POSITIVE_INFINITY, DOUBLE.getDouble(doubles, 3));
+
+                var realAverage = new AggregateSpec(AggregateSpec.Function.AVG,
+                        Optional.of(new FlightColumnHandle("v", "v", REAL)),
+                        new FlightColumnHandle("state", "state", RowType.anonymous(List.of(BIGINT, DOUBLE))));
+                var reals = FlightAggregationStates.readFinal(realAverage, root);
+                assertEquals((long) Float.floatToRawIntBits(15.0f), REAL.getLong(reals, 0));
+                assertTrue(reals.isNull(1));
+                assertTrue(Float.isNaN(Float.intBitsToFloat((int) REAL.getLong(reals, 2))));
+                assertEquals((long) Float.floatToRawIntBits(Float.POSITIVE_INFINITY), REAL.getLong(reals, 3));
+            }
+        }
+    }
+
+    /** Preserves nullable REAL sums and narrows the DOUBLE accumulation only at output. */
+    @Test
+    void finishesCompleteRealSums() {
+        try (var allocator = new RootAllocator(); var sums = new Float8Vector("state", allocator)) {
+            sums.allocateNew(2);
+            sums.set(0, 2.0 * Float.MAX_VALUE);
+            sums.setNull(1);
+            sums.setValueCount(2);
+            try (var root = VectorSchemaRoot.of(sums)) {
+                root.setRowCount(2);
+                var sum = new AggregateSpec(AggregateSpec.Function.SUM,
+                        Optional.of(new FlightColumnHandle("v", "v", REAL)),
+                        new FlightColumnHandle("state", "state", DOUBLE));
+                var block = FlightAggregationStates.readFinal(sum, root);
+                assertEquals((long) Float.floatToRawIntBits(Float.POSITIVE_INFINITY), REAL.getLong(block, 0));
+                assertTrue(block.isNull(1));
+            }
+        }
+    }
+
     /** Checks integer sums remain exact beyond DOUBLE precision and reject BIGINT overflow. */
     @Test
     void convertsExactIntegerSums() {

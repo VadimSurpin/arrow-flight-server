@@ -1,5 +1,6 @@
 package pro.surpin.data.arrowflight.trino.pushdown;
 
+import pro.surpin.data.arrowflight.trino.metadata.FlightAggregation;
 import pro.surpin.data.arrowflight.trino.metadata.FlightColumnHandle;
 import pro.surpin.data.arrowflight.trino.metadata.FlightTableHandle;
 
@@ -27,24 +28,16 @@ public final class FlightQueries {
     }
 
     /**
-     * Requests final grouped counts from a single Flight plan.
+     * Requests aggregates for whole groups from a single Flight plan.
      *
      * @param table input table
-     * @param group physical grouping column with a valid hint identifier
-     * @param output final count column
+     * @param aggregation aggregate contracts and one physical grouping column
      * @param columnQuote identifier quote
      * @return SQL with the complete-groups hint
      */
-    public static String completeCount(FlightTableHandle table, FlightColumnHandle group, FlightColumnHandle output,
-                                       String columnQuote) {
-        SqlRenderer renderer = new SqlRenderer(columnQuote);
-        String key = renderer.quoteIdentifier(group.remoteName());
-        String source = renderer.quoteIdentifier(table.remoteSchema()) + "."
-                + renderer.quoteIdentifier(table.remoteTable());
-        String where = FlightFilters.toExpr(table.constraint()).map(renderer::render).orElse(null);
-        return "/*+ complete_groups(" + group.remoteName() + ") */ SELECT " + key + ", COUNT(*) AS "
-                + renderer.quoteIdentifier(output.remoteName()) + " FROM " + source
-                + (where == null ? "" : " WHERE " + where) + " GROUP BY " + key;
+    public static String complete(FlightTableHandle table, FlightAggregation aggregation, String columnQuote) {
+        String key = aggregation.groupingColumns().getFirst().remoteName();
+        return "/*+ complete_groups(" + key + ") */ " + select(table.withAggregation(aggregation), columnQuote);
     }
 
     /**

@@ -24,6 +24,7 @@ final class FlightPageSource implements ConnectorPageSource {
     private final FlightService.BatchReader reader;
     private final List<FlightColumnHandle> columns;
     private final List<AggregateSpec> aggregates;
+    private final boolean complete;
 
     private boolean finished;
     private long completedBytes;
@@ -49,7 +50,21 @@ final class FlightPageSource implements ConnectorPageSource {
      * @param aggregates partial aggregate contracts
      */
     FlightPageSource(FlightService.BatchReader reader, List<FlightColumnHandle> columns, List<AggregateSpec> aggregates) {
+        this(reader, columns, aggregates, false);
+    }
+
+    /**
+     * Creates a page source with aggregate decoding.
+     *
+     * @param reader endpoint reader
+     * @param columns output columns
+     * @param aggregates aggregate contracts
+     * @param complete whether this endpoint owns whole groups and returns inputs to final scalar values
+     */
+    FlightPageSource(FlightService.BatchReader reader, List<FlightColumnHandle> columns, List<AggregateSpec> aggregates,
+                     boolean complete) {
         this.reader = reader;
+        this.complete = complete;
         this.columns = List.copyOf(columns);
         this.aggregates = List.copyOf(aggregates);
     }
@@ -88,7 +103,8 @@ final class FlightPageSource implements ConnectorPageSource {
             VectorSchemaRoot root = reader.root();
             Map<String, Block> states = new LinkedHashMap<>();
             for (AggregateSpec aggregate : aggregates) {
-                states.put(aggregate.output().remoteName(), FlightAggregationStates.read(aggregate, root));
+                states.put(aggregate.output().remoteName(), complete
+                        ? FlightAggregationStates.readFinal(aggregate, root) : FlightAggregationStates.read(aggregate, root));
             }
             memoryUsage = root.getFieldVectors().stream()
                     .mapToLong(FlightPageSource::retainedBytes).sum();

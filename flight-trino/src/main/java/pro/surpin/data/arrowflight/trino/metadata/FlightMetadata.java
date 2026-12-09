@@ -296,27 +296,40 @@ public final class FlightMetadata implements ConnectorMetadata {
         if (!completeAggregationTable.equals(handle.remoteSchema() + "." + handle.remoteTable())
                 || partitioning.appliesTo(handle.remoteSchema(), handle.remoteTable())
                 || handle.hasAggregation() || handle.constraint().isNone()
-                || aggregates.size() != 1 || groupingSets.size() != 1 || groupingSets.getFirst().size() != 1
+                || aggregates.isEmpty() || groupingSets.size() != 1 || groupingSets.getFirst().size() != 1
                 || !(groupingSets.getFirst().getFirst() instanceof FlightColumnHandle group)
                 || group.expression() != null || !group.remoteName().matches("[A-Za-z_][A-Za-z0-9_]*")
                 || !(group.type() instanceof IntegerType || group.type() instanceof BigintType)) {
             return Optional.empty();
         }
-        AggregateFunction aggregate = aggregates.getFirst();
-        if (!aggregate.getFunctionName().equalsIgnoreCase("count") || !BigintType.BIGINT.equals(aggregate.getOutputType())
-                || !aggregate.getArguments().isEmpty() || !aggregate.getSortItems().isEmpty()
-                || aggregate.getFilter().isPresent() || aggregate.isDistinct()) {
-            return Optional.empty();
+        List<AggregateSpec> specifications = new ArrayList<>();
+        List<FlightColumnHandle> remoteColumns = new ArrayList<>(List.of(group));
+        List<FlightColumnHandle> outputs = new ArrayList<>(List.of(group));
+        List<ConnectorExpression> projections = new ArrayList<>();
+        List<Assignment> resultAssignments = new ArrayList<>();
+        Set<String> names = new LinkedHashSet<>(List.of(lower(group.remoteName())));
+        names.add(lower(group.name()));
+        for (int i = 0; i < aggregates.size(); i++) {
+            var specification = completeSpecification(aggregates.get(i), assignments, i, names);
+            if (specification.isEmpty()) {
+                return Optional.empty();
+            }
+            AggregateSpec spec = specification.orElseThrow();
+            specifications.add(spec);
+            spec.remoteAggregates().forEach(remote -> remoteColumns.add(remote.output()));
+            String name = spec.output().remoteName();
+            FlightColumnHandle output = new FlightColumnHandle(name, name, spec.resultType());
+            outputs.add(output);
+            projections.add(new Variable(name, output.type()));
+            resultAssignments.add(new Assignment(name, output, output.type()));
         }
 
-        String name = group.remoteName().equalsIgnoreCase("__flight_count_0")
-                || group.name().equalsIgnoreCase("__flight_count_0") ? "__flight_count_0_" : "__flight_count_0";
-        FlightColumnHandle output = new FlightColumnHandle(name, name, BigintType.BIGINT);
-        List<FlightColumnHandle> columns = List.of(group, output);
+        FlightAggregation aggregation = new FlightAggregation(List.of(group), specifications);
         List<FlightSplit> splits;
         try {
-            var plan = service.plan(FlightQueries.completeCount(handle, group, output, columnQuote));
-            if (!matchesCompleteSchema(plan.getSchema(), columns)) {
+            var plan = service.plan(FlightQueries.complete(handle, aggregation, columnQuote));
+            if (!matchesCompleteSchema(plan.getSchema(), remoteColumns)
+                    || specifications.stream().anyMatch(spec -> !spec.safeCompleteSum(plan.getTotalRecords()))) {
                 return Optional.empty();
             }
             splits = FlightSplit.fromPlan(plan);
@@ -329,13 +342,65 @@ public final class FlightMetadata implements ConnectorMetadata {
                 default -> throw e;
             }
         }
-        return Optional.of(new AggregationApplicationResult<>(handle.withCompleteAggregation(columns, splits),
-                List.of(new Variable(name, output.type())),
-                List.of(new Assignment(name, output, output.type())), Map.of(), false));
+        return Optional.of(new AggregationApplicationResult<>(handle.withCompleteAggregation(aggregation, outputs, splits),
+                projections, resultAssignments, Map.of(), false));
     }
 
     /**
-     * Checks that a complete Flight plan exposes the requested physical grouping column and final count.
+     * Builds a physical aggregate for complete grouping, preserving its final Trino type.
+     *
+     * @param aggregate Trino aggregate request
+     * @param assignments projected variables and columns
+     * @param ordinal aggregate position used in remote aliases
+     * @param names reserved names, updated for an accepted aggregate
+     * @return aggregate contract, or empty for an unsupported request
+     */
+    private static Optional<AggregateSpec> completeSpecification(AggregateFunction aggregate,
+            Map<String, ColumnHandle> assignments, int ordinal, Set<String> names) {
+        if (aggregate.isDistinct() || aggregate.getFilter().isPresent() || !aggregate.getSortItems().isEmpty()
+                || aggregate.getArguments().size() > 1) {
+            return Optional.empty();
+        }
+        AggregateSpec.Function function;
+        try {
+            function = AggregateSpec.Function.valueOf(aggregate.getFunctionName().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException ignored) {
+            return Optional.empty();
+        }
+        Optional<FlightColumnHandle> input = Optional.empty();
+        if (!aggregate.getArguments().isEmpty()) {
+            if (!(aggregate.getArguments().getFirst() instanceof Variable variable)
+                    || !(assignments.get(variable.getName()) instanceof FlightColumnHandle column)
+                    || column.expression() != null || !variable.getType().equals(column.type())) {
+                return Optional.empty();
+            }
+            input = Optional.of(column);
+        } else if (function != AggregateSpec.Function.COUNT) {
+            return Optional.empty();
+        }
+        Optional<Type> stateType = AggregateSpec.intermediateType(function, input);
+        if (stateType.isEmpty()) {
+            return Optional.empty();
+        }
+        String name = "__flight_" + function.name().toLowerCase(Locale.ROOT) + "_" + ordinal;
+        while (true) {
+            AggregateSpec spec = new AggregateSpec(function, input, new FlightColumnHandle(name, name, stateType.orElseThrow()));
+            if (!spec.supportedByServer() || !spec.resultType().equals(aggregate.getOutputType())) {
+                return Optional.empty();
+            }
+            List<String> remoteNames = spec.remoteAggregates().stream()
+                    .map(remote -> lower(remote.output().remoteName())).toList();
+            if (!names.contains(name) && remoteNames.stream().noneMatch(names::contains)) {
+                names.add(name);
+                names.addAll(remoteNames);
+                return Optional.of(spec);
+            }
+            name += "_";
+        }
+    }
+
+    /**
+     * Checks that a complete Flight plan exposes the expected grouping and aggregate input columns.
      *
      * @param schema Flight result schema
      * @param columns expected result columns
@@ -527,11 +592,11 @@ public final class FlightMetadata implements ConnectorMetadata {
      * @throws IllegalStateException if the table no longer exists
      */
     List<FlightColumnHandle> columns(FlightTableHandle handle) {
-        if (handle.aggregation().isPresent()) {
-            return handle.aggregation().orElseThrow().outputColumns();
-        }
         if (handle.completeSplits().isPresent()) {
             return handle.columns().orElseThrow();
+        }
+        if (handle.aggregation().isPresent()) {
+            return handle.aggregation().orElseThrow().outputColumns();
         }
         Schema schema = tables(handle.remoteSchema()).get(handle.remoteTable());
         if (schema == null) {
