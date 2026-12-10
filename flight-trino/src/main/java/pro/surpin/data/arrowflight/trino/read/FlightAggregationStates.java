@@ -47,12 +47,11 @@ final class FlightAggregationStates {
                 yield ArrowToTrinoBlockConverter.toBlock(BIGINT, value, batch.getRowCount());
             }
             case SCALAR -> {
-                if (specification.output().type() instanceof DecimalType decimal) {
-                    validateDecimal((DecimalVector) value, decimal, batch.getRowCount());
+                if (specification.output().type() instanceof DecimalType decimal && value instanceof DecimalVector values) {
+                    validateDecimal(values, decimal, batch.getRowCount());
                 }
                 yield ArrowToTrinoBlockConverter.toBlock(specification.output().type(), value, batch.getRowCount());
             }
-            case LONG_SUM -> longSum((DecimalVector) value, batch.getRowCount());
             case AVERAGE, REAL_AVERAGE -> average(specification, batch, (Float8Vector) value);
             case DECIMAL_SUM, DECIMAL_AVERAGE -> decimal(specification, batch, value);
             case NEGATED_EXTREMUM -> negateExtremum(specification, value, batch.getRowCount());
@@ -228,26 +227,6 @@ final class FlightAggregationStates {
                 }
             });
             default -> throw new IllegalStateException("Unsupported empty aggregate state");
-        }
-        return builder.build();
-    }
-
-    /**
-     * Converts exact decimal partial sums to checked BIGINT states.
-     *
-     * @param sums exact remote sums
-     * @param rows row count
-     * @return nullable BIGINT states
-     * @throws ArithmeticException if a partial sum exceeds BIGINT range
-     */
-    private static Block longSum(DecimalVector sums, int rows) {
-        var builder = BIGINT.createFixedSizeBlockBuilder(rows);
-        for (int row = 0; row < rows; row++) {
-            if (sums.isNull(row)) {
-                builder.appendNull();
-            } else {
-                BIGINT.writeLong(builder, sums.getObject(row).longValueExact());
-            }
         }
         return builder.build();
     }

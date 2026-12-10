@@ -77,7 +77,6 @@ public final class FlightQueries {
                         input = switch (remote.inputCast()) {
                             case NONE -> input;
                             case DOUBLE -> "CAST(" + input + " AS DOUBLE)";
-                            case DECIMAL_19 -> "CAST(" + input + " AS DECIMAL(19, 0))";
                             case NEGATE -> "-(" + input + ")";
                             case CHARACTER_LENGTH -> input + ", "
                                     + ((io.trino.spi.type.CharType) remote.input().orElseThrow().type()).getLength();

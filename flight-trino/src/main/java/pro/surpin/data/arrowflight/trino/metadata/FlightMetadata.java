@@ -328,8 +328,7 @@ public final class FlightMetadata implements ConnectorMetadata {
         List<FlightSplit> splits;
         try {
             var plan = service.plan(FlightQueries.complete(handle, aggregation, columnQuote));
-            if (!matchesCompleteSchema(plan.getSchema(), remoteColumns)
-                    || specifications.stream().anyMatch(spec -> !spec.safeCompleteSum(plan.getTotalRecords()))) {
+            if (!matchesCompleteSchema(plan.getSchema(), remoteColumns)) {
                 return Optional.empty();
             }
             splits = FlightSplit.fromPlan(plan);

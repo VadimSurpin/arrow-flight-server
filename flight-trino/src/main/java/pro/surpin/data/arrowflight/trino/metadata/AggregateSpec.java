@@ -53,10 +53,10 @@ public record AggregateSpec(@JsonProperty("function") Function function,
     public enum RemoteFunction { COUNT, MIN, MAX, SUM, FLIGHT_EXACT_SUM, FLIGHT_CHAR_MIN, FLIGHT_CHAR_MAX, FLIGHT_UUID_MIN, FLIGHT_UUID_MAX }
 
     /** Native state assembly strategies. */
-    public enum StateFormat { COUNT, SCALAR, LONG_SUM, AVERAGE, REAL_AVERAGE, DECIMAL_SUM, DECIMAL_AVERAGE, NEGATED_EXTREMUM }
+    public enum StateFormat { COUNT, SCALAR, AVERAGE, REAL_AVERAGE, DECIMAL_SUM, DECIMAL_AVERAGE, NEGATED_EXTREMUM }
 
     /** Explicit conversions applied to remote aggregate inputs. */
-    public enum InputCast { NONE, DOUBLE, DECIMAL_19, NEGATE, CHARACTER_LENGTH }
+    public enum InputCast { NONE, DOUBLE, NEGATE, CHARACTER_LENGTH }
 
     /** Native states supplied when a global scan has no endpoints. */
     public enum EmptyState { ZERO, NULL, AVERAGE_ZERO }
@@ -105,7 +105,7 @@ public record AggregateSpec(@JsonProperty("function") Function function,
                     || input.filter(FlightColumnHandle::nullFreeOrder).isPresent() && type != null && type.isOrderable()
                     ? Optional.ofNullable(type) : Optional.empty();
             case SUM -> isInterval(type) ? Optional.of(BIGINT) : type instanceof DecimalType ? Optional.of(VARBINARY)
-                    : integral(type) ? Optional.of(BIGINT) : floating(type) ? Optional.of(DOUBLE) : Optional.empty();
+                    : floating(type) ? Optional.of(DOUBLE) : Optional.empty();
             case AVG -> type instanceof DecimalType ? Optional.of(VARBINARY)
                     : REAL.equals(type) ? Optional.of(RowType.anonymous(List.of(BIGINT, DOUBLE)))
                     : integral(type) || DOUBLE.equals(type) || isInterval(type)
@@ -127,9 +127,10 @@ public record AggregateSpec(@JsonProperty("function") Function function,
             case COUNT -> type == null || integral(type) || floating(type) || BOOLEAN.equals(type)
                     || type instanceof io.trino.spi.type.VarcharType || type instanceof DecimalType
                     || DATE.equals(type) || type instanceof TimestampType || VARBINARY.equals(type);
-            case MIN -> integral(type) || floating(type);
-            case MAX -> integral(type);
-            case SUM, AVG -> integral(type) || floating(type);
+            case MIN -> integral(type) || floating(type) || type instanceof DecimalType;
+            case MAX -> integral(type) || type instanceof DecimalType;
+            case SUM -> floating(type);
+            case AVG -> integral(type) || floating(type);
         };
     }
 
@@ -152,27 +153,6 @@ public record AggregateSpec(@JsonProperty("function") Function function,
     }
 
     /**
-     * Checks that any order of additions for a complete integral SUM fits in a Trino BIGINT.
-     *
-     * @param inputRows total Parquet footer rows for the approved plan, or negative when unavailable
-     * @return whether the full plan preserves checked integer addition
-     */
-    public boolean safeCompleteSum(long inputRows) {
-        if (function != Function.SUM || !resultType().equals(BIGINT)) {
-            return true;
-        }
-        Type type = input.orElseThrow().type();
-        // Each group and intermediate subtotal can consume at most all rows of the plan.
-        long maximumRows = switch (type.getTypeSignature().getBase()) {
-            case "tinyint" -> Long.MAX_VALUE / 128;
-            case "smallint" -> Long.MAX_VALUE / 32_768;
-            case "integer" -> Long.MAX_VALUE / (1L << 31);
-            default -> 1;
-        };
-        return inputRows >= 0 && inputRows <= maximumRows;
-    }
-
-    /**
      * Returns the state assembly strategy.
      *
      * @return native state format
@@ -183,7 +163,7 @@ public record AggregateSpec(@JsonProperty("function") Function function,
             case AVG -> input.orElseThrow().type() instanceof DecimalType ? StateFormat.DECIMAL_AVERAGE
                     : input.orElseThrow().type().equals(REAL) ? StateFormat.REAL_AVERAGE : StateFormat.AVERAGE;
             case SUM -> input.orElseThrow().type() instanceof DecimalType ? StateFormat.DECIMAL_SUM
-                    : output.type().equals(BIGINT) ? StateFormat.LONG_SUM : StateFormat.SCALAR;
+                    : StateFormat.SCALAR;
             case MAX -> floating(input.orElseThrow().type()) ? StateFormat.NEGATED_EXTREMUM : StateFormat.SCALAR;
             default -> StateFormat.SCALAR;
         };
@@ -197,7 +177,7 @@ public record AggregateSpec(@JsonProperty("function") Function function,
     public EmptyState emptyState() {
         return switch (stateFormat()) {
             case COUNT -> EmptyState.ZERO;
-            case SCALAR, LONG_SUM, NEGATED_EXTREMUM, DECIMAL_SUM, DECIMAL_AVERAGE -> EmptyState.NULL;
+            case SCALAR, NEGATED_EXTREMUM, DECIMAL_SUM, DECIMAL_AVERAGE -> EmptyState.NULL;
             case AVERAGE, REAL_AVERAGE -> EmptyState.AVERAGE_ZERO;
         };
     }
@@ -245,17 +225,11 @@ public record AggregateSpec(@JsonProperty("function") Function function,
             return List.of(
                     new RemoteAggregate(RemoteFunction.SUM, input,
                             new FlightColumnHandle(name + "_sum", name + "_sum", DOUBLE),
-                            DOUBLE.equals(input.orElseThrow().type()) ? InputCast.NONE : InputCast.DOUBLE),
+                            integral(input.orElseThrow().type()) ? InputCast.DOUBLE : InputCast.NONE),
                     new RemoteAggregate(RemoteFunction.COUNT, input,
                             new FlightColumnHandle(name + "_count", name + "_count", BIGINT), InputCast.NONE));
         }
-        if (stateFormat() == StateFormat.LONG_SUM) {
-            return List.of(new RemoteAggregate(RemoteFunction.SUM, input,
-                    new FlightColumnHandle(output.name(), output.remoteName(), DecimalType.createDecimalType(29, 0)),
-                    InputCast.DECIMAL_19));
-        }
-        return List.of(new RemoteAggregate(RemoteFunction.valueOf(function.name()), input, output,
-                function == Function.SUM && REAL.equals(input.orElseThrow().type()) ? InputCast.DOUBLE : InputCast.NONE));
+        return List.of(new RemoteAggregate(RemoteFunction.valueOf(function.name()), input, output, InputCast.NONE));
     }
 
     /**

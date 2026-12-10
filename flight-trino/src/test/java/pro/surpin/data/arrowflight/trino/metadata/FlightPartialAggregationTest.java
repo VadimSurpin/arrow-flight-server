@@ -178,28 +178,23 @@ class FlightPartialAggregationTest {
         assertEquals(CallStatus.UNAUTHORIZED.code(), denied.status().code());
     }
 
-    /** Checks that an integral SUM is accepted only with a safe upper bound on the number of additions. */
+    /** Checks integral SUM stays native in both modes, even alongside a supported COUNT. */
     @Test
-    void boundsIntegralSumBeforeAcceptingCompletePlan() {
+    void leavesIntegralSumInTrino() {
         FlightService service = mock(FlightService.class);
         FlightMetadata metadata = new FlightMetadata(service, "", null, FlightPartitioning.NONE, "S.T");
-        var input = new FlightColumnHandle("v", "V", io.trino.spi.type.IntegerType.INTEGER);
-        var aggregate = new AggregateFunction("sum", BIGINT, List.of(new Variable("v", input.type())),
-                List.of(), false, Optional.empty());
-        var assignments = Map.<String, ColumnHandle>of("v", input);
         var groups = List.of(List.<ColumnHandle>of(KEY));
-        String sql = "/*+ complete_groups(Key) */ SELECT Key, SUM(CAST(V AS DECIMAL(19, 0))) AS __flight_sum_0"
-                + " FROM S.T GROUP BY Key";
-        Schema schema = new Schema(List.of(new Field("Key", FieldType.nullable(new ArrowType.Int(64, true)), null),
-                new Field("__flight_sum_0", FieldType.nullable(new ArrowType.Decimal(29, 0, 128)), null)));
-        long limit = Long.MAX_VALUE / (1L << 31);
-        Endpoint[] endpoints = {new Endpoint(new URI[0], new byte[] {1})};
-        when(service.plan(sql)).thenReturn(new QueryEndpoints(schema, endpoints, 0, -1),
-                new QueryEndpoints(schema, endpoints, 0, limit + 1), new QueryEndpoints(schema, endpoints, 0, limit));
-        assertTrue(metadata.applyAggregation(session(false), TABLE, List.of(aggregate), assignments, groups).isEmpty());
-        assertTrue(metadata.applyAggregation(session(false), TABLE, List.of(aggregate), assignments, groups).isEmpty());
-        var result = metadata.applyAggregation(session(false), TABLE, List.of(aggregate), assignments, groups).orElseThrow();
-        assertEquals(List.of(new Variable("__flight_sum_0", BIGINT)), result.getProjections());
+        for (Type type : List.of(BIGINT, io.trino.spi.type.IntegerType.INTEGER,
+                io.trino.spi.type.SmallintType.SMALLINT, io.trino.spi.type.TinyintType.TINYINT)) {
+            var input = new FlightColumnHandle("v", "V", type);
+            var sum = aggregate("sum", BIGINT, "v", type);
+            var assignments = Map.<String, ColumnHandle>of("v", input);
+            var mixed = List.of(count(List.of()), sum);
+            assertTrue(metadata.applyPartialAggregation(session(true), TABLE, mixed, assignments,
+                    groups, List.of(BIGINT, BIGINT)).isEmpty());
+            assertTrue(metadata.applyAggregation(session(false), TABLE, mixed, assignments, groups).isEmpty());
+        }
+        verifyNoInteractions(service);
     }
 
     /** Checks ungrouped counts and the default disabled setting. */
@@ -301,25 +296,25 @@ class FlightPartialAggregationTest {
         Type averageType = io.trino.spi.type.RowType.anonymous(List.of(DOUBLE, BIGINT));
         List<AggregateFunction> functions = List.of(
                 aggregate("min", BIGINT, "k", BIGINT), aggregate("max", BIGINT, "k", BIGINT),
-                aggregate("sum", BIGINT, "k", BIGINT), aggregate("sum", DOUBLE, "d", DOUBLE),
+                aggregate("sum", DOUBLE, "d", DOUBLE),
                 aggregate("avg", DOUBLE, "k", BIGINT), aggregate("avg", DOUBLE, "d", DOUBLE));
         var result = new FlightMetadata(mock(FlightService.class)).applyPartialAggregation(session(true), TABLE,
                 functions, Map.of("k", KEY, "d", floating), List.of(List.of(KEY)),
-                List.of(BIGINT, BIGINT, BIGINT, DOUBLE, averageType, averageType)).orElseThrow();
+                List.of(BIGINT, BIGINT, DOUBLE, averageType, averageType)).orElseThrow();
         FlightTableHandle handle = (FlightTableHandle) result.getHandle();
         assertEquals("SELECT Key, MIN(Key) AS __flight_min_0, MAX(Key) AS __flight_max_1, "
-                + "SUM(CAST(Key AS DECIMAL(19, 0))) AS __flight_sum_2, SUM(D) AS __flight_sum_3, "
-                + "SUM(CAST(Key AS DOUBLE)) AS __flight_avg_4_sum, COUNT(Key) AS __flight_avg_4_count, "
-                + "SUM(D) AS __flight_avg_5_sum, COUNT(D) AS __flight_avg_5_count FROM S.T GROUP BY Key",
+                + "SUM(D) AS __flight_sum_2, "
+                + "SUM(CAST(Key AS DOUBLE)) AS __flight_avg_3_sum, COUNT(Key) AS __flight_avg_3_count, "
+                + "SUM(D) AS __flight_avg_4_sum, COUNT(D) AS __flight_avg_4_count FROM S.T GROUP BY Key",
                 FlightQueries.select(handle, ""));
         var specifications = handle.aggregation().orElseThrow().aggregates();
-        assertEquals(AggregateSpec.StateFormat.LONG_SUM, specifications.get(2).stateFormat());
+        assertEquals(AggregateSpec.StateFormat.SCALAR, specifications.get(2).stateFormat());
         assertEquals(AggregateSpec.EmptyState.NULL, specifications.get(0).emptyState());
         assertEquals(AggregateSpec.EmptyState.AVERAGE_ZERO, specifications.get(4).emptyState());
         assertEquals(averageType, result.getProjections().get(4).getType());
     }
 
-    /** Checks all supported integer widths retain their extrema and use native BIGINT SUM states. */
+    /** Checks all supported integer widths retain their extrema. */
     @Test
     void acceptsSupportedIntegerWidths() {
         for (Type type : List.of(BIGINT, io.trino.spi.type.IntegerType.INTEGER,
@@ -328,8 +323,8 @@ class FlightPartialAggregationTest {
             Type averageType = io.trino.spi.type.RowType.anonymous(List.of(DOUBLE, BIGINT));
             var result = new FlightMetadata(mock(FlightService.class)).applyPartialAggregation(session(true), TABLE,
                     List.of(aggregate("min", type, "v", type), aggregate("max", type, "v", type),
-                            aggregate("sum", BIGINT, "v", type), aggregate("avg", DOUBLE, "v", type)),
-                    Map.of("v", input), List.of(List.of()), List.of(type, type, BIGINT, averageType));
+                            aggregate("avg", DOUBLE, "v", type)),
+                    Map.of("v", input), List.of(List.of()), List.of(type, type, averageType));
             assertTrue(result.isPresent(), type.toString());
         }
     }
@@ -345,14 +340,15 @@ class FlightPartialAggregationTest {
         assertEquals(new Variable("__flight_avg_0_", averageType), result.getProjections().getFirst());
     }
 
-    /** Checks floating MIN remains available while server-dependent contracts fall back as a whole. */
+    /** Checks exact decimal extrema and floating MIN are accepted, with fallback for unsupported requests. */
     @Test
     void retainsSupportedExtremaAndRejectsServerExtensions() {
         for (Type type : List.of(REAL, DOUBLE, createDecimalType(9, 2), createDecimalType(18, 2),
                 createDecimalType(19, 3), createDecimalType(38, 18), createDecimalType(38, 0))) {
             FlightColumnHandle column = new FlightColumnHandle("v", "V", type);
             for (String function : List.of("min", "max", "sum", "avg")) {
-                boolean supported = !(type instanceof io.trino.spi.type.DecimalType) && !function.equals("max");
+                boolean supported = type instanceof io.trino.spi.type.DecimalType
+                        ? function.equals("min") || function.equals("max") : !function.equals("max");
                 Type state = AggregateSpec.intermediateType(AggregateSpec.Function.valueOf(
                         function.toUpperCase(java.util.Locale.ROOT)), Optional.of(column)).orElseThrow();
                 Type resultType = function.equals("sum") && type instanceof io.trino.spi.type.DecimalType decimal
@@ -363,6 +359,14 @@ class FlightPartialAggregationTest {
                 assertEquals(supported, result.isPresent(), function + " " + type);
                 if (supported && function.equals("min")) {
                     assertEquals("SELECT MIN(V) AS __flight_min_0 FROM S.T",
+                            FlightQueries.select((FlightTableHandle) result.orElseThrow().getHandle(), ""));
+                }
+                if (supported && function.equals("sum")) {
+                    assertEquals("SELECT SUM(V) AS __flight_sum_0 FROM S.T",
+                            FlightQueries.select((FlightTableHandle) result.orElseThrow().getHandle(), ""));
+                }
+                if (supported && function.equals("avg")) {
+                    assertEquals("SELECT SUM(V) AS __flight_avg_0_sum, COUNT(V) AS __flight_avg_0_count FROM S.T",
                             FlightQueries.select((FlightTableHandle) result.orElseThrow().getHandle(), ""));
                 }
                 if (!supported) {

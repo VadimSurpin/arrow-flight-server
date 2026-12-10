@@ -48,7 +48,7 @@ class NumericAggregateContractTest {
                     new FlightColumnHandle("state", "state", state));
             assertEquals(state, AggregateSpec.intermediateType(function, Optional.of(input)).orElseThrow());
             assertEquals(REAL, specification.resultType());
-            assertEquals(AggregateSpec.InputCast.DOUBLE, specification.remoteAggregates().getFirst().inputCast());
+            assertEquals(AggregateSpec.InputCast.NONE, specification.remoteAggregates().getFirst().inputCast());
         }
     }
 }

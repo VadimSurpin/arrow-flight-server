@@ -34,10 +34,10 @@ the query connection with `SET SESSION flight.partial_aggregation_pushdown = tru
 | Operation | Execution with the main server |
 | --- | --- |
 | COUNT of supported physical scalar columns | Flight partial states, native Trino final |
-| Integer MIN/MAX and floating MIN | Flight partial states, native Trino final |
-| Integer and floating SUM/AVG | Flight partial states, native Trino final |
+| Integer and decimal MIN/MAX, and floating MIN | Flight partial states, native Trino final |
+| Floating SUM and integer or floating AVG | Flight partial states, native Trino final |
 | Integer, Boolean and VARCHAR grouping keys | Supported with the preceding contracts |
-| Decimal SUM/AVG, decimal extrema and floating MAX | Trino |
+| Integer SUM, decimal SUM/AVG and floating MAX | Trino |
 | Computed projections, CASE/COALESCE and aggregate masks | Trino |
 | CHAR/UUID/IP/interval and composite aggregate contracts | Trino |
 | Additional grouping key types | Trino |
@@ -67,10 +67,8 @@ The connector supports `COUNT(*)`, `COUNT(column)` and the supported numeric
 `COUNT(column)` for the whole group. The connector returns the final scalar
 as `DOUBLE` or `REAL`, or NULL when the count is zero. `COUNT(column)` skips NULLs.
 
-For integral `SUM`, the connector requires the Parquet footer row count from
-the approved Flight plan to bound any intermediate BIGINT addition. An
-unrestricted BIGINT input with more than one row falls back to Trino. An
-unsupported aggregate, unavailable grouping ranges or connector-level scan
+Trino evaluates integral `SUM` with its native BIGINT overflow checks.
+An unsupported aggregate, unavailable grouping ranges or connector-level scan
 partitioning also leaves aggregation in Trino. An accepted complete scan
 reads the original Flight endpoints, and a read failure fails the query.
 

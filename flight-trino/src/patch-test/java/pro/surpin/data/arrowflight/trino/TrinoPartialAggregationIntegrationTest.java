@@ -117,7 +117,9 @@ class TrinoPartialAggregationIntegrationTest {
                 String file = complete.resolve("part-" + i + ".parquet").toString().replace("'", "''");
                 statement.execute("COPY (SELECT *, CAST(v AS FLOAT) AS r, "
                         + "CASE k WHEN 10 THEN 'NaN'::DOUBLE WHEN 11 THEN 'Infinity'::DOUBLE ELSE v::DOUBLE END d, "
-                        + "CASE WHEN k = 2 AND v = 10 THEN 9223372036854775807::BIGINT ELSE v::BIGINT END b "
+                        + "CASE WHEN k = 2 AND v = 10 THEN 9223372036854775807::BIGINT ELSE v::BIGINT END b, "
+                        + "v::DECIMAL(9,2) AS price, CASE v WHEN 10 THEN '90071992547409.931'"
+                        + " WHEN 20 THEN '90071992547409.932' ELSE v::VARCHAR END::DECIMAL(19,3) AS wide_price "
                         + "FROM (VALUES " + fileRows.get(i) + ") t(k,v)) TO '" + file + "' (FORMAT PARQUET)");
             }
         }
@@ -437,7 +439,8 @@ class TrinoPartialAggregationIntegrationTest {
                 assertEquals(expected.getTypes(), actual.getTypes(), sql);
                 assertEquals(expected.getMaterializedRows(), actual.getMaterializedRows(), sql);
                 assertFalse(QUERIES.stream().anyMatch(query -> query.contains("FLIGHT_EXACT_SUM(")), QUERIES.toString());
-                assertFalse(QUERIES.stream().anyMatch(query -> query.contains("SUM(CAST(mixed_r AS DOUBLE))")), QUERIES.toString());
+                assertFalse(QUERIES.stream().anyMatch(query -> query.contains("SUM(mixed_r)")
+                        || query.contains("SUM(CAST(mixed_r AS DOUBLE))")), QUERIES.toString());
             }
             for (String function : List.of("sum(mixed_r)", "avg(mixed_r)", "sum(decimal38)", "avg(decimal38)")) {
                 assertNull(trino.execute(session(true, concurrency), "SELECT " + function
@@ -469,6 +472,13 @@ class TrinoPartialAggregationIntegrationTest {
             }
             assertEquals(new BigDecimal("0"), trino.execute(session(true, concurrency),
                     "SELECT sum(wide) FROM " + table).getOnlyValue());
+            assertEquals(new BigDecimal("0"), trino.execute(session(true, concurrency),
+                    "SELECT sum(wide) FROM single_flight.test_schema.exact WHERE id IN (0, 3)").getOnlyValue());
+            String unequal = "SELECT avg(wide) FROM " + table + " WHERE id <> 5";
+            QUERIES.clear();
+            assertEquals(new BigDecimal("20000000000000000000000000000000000000"),
+                    trino.execute(session(true, concurrency), unequal).getOnlyValue());
+            assertTrue(QUERIES.stream().allMatch(query -> !query.contains("__flight_avg_")), QUERIES.toString());
             assertEquals(new BigDecimal("-1"), trino.execute(session(true, concurrency),
                     "SELECT avg(rounding) FROM " + table).getOnlyValue());
             assertEquals(new BigDecimal("0.02"), trino.execute(session(true, concurrency),
@@ -642,7 +652,7 @@ class TrinoPartialAggregationIntegrationTest {
         FAILURE_BATCHES.set(0);
         QUERIES.clear();
         assertThrows(RuntimeException.class, () -> trino.execute(session(true, 4),
-                "SELECT count(*), sum(v), avg(d) FROM failing_flight.test_schema.grouped"));
+                "SELECT count(*), sum(d), avg(d) FROM failing_flight.test_schema.grouped"));
         assertTrue(FAILURE_BATCHES.get() > 0, "Failure must occur after a real state batch");
         assertTrue(QUERIES.stream().anyMatch(query -> query.contains("__flight_avg_")), QUERIES.toString());
     }
@@ -765,10 +775,12 @@ class TrinoPartialAggregationIntegrationTest {
             QUERIES.clear();
             assertEquals(20.0, trino.execute(session(true, concurrency), "SELECT avg(d) FROM grouped").getOnlyValue());
             assertEquals(2, QUERIES.stream().filter(sql -> sql.contains("SUM(d)") && sql.contains("COUNT(d)")).count(), QUERIES.toString());
+            QUERIES.clear();
             assertEquals(9007199254740994L,
                     trino.execute(session(true, concurrency), "SELECT sum(exact_value) FROM grouped").getOnlyValue());
+            assertFalse(QUERIES.stream().anyMatch(query -> query.contains("__flight_sum_")), QUERIES.toString());
             String plan = (String) trino.execute(session(true, concurrency),
-                    "EXPLAIN SELECT k, min(v), max(v), sum(v), avg(d) FROM grouped GROUP BY k").getOnlyValue();
+                    "EXPLAIN SELECT k, min(v), max(v), sum(d), avg(d) FROM grouped GROUP BY k").getOnlyValue();
             for (String state : List.of("__flight_min_", "__flight_max_", "__flight_sum_", "__flight_avg_", "FINAL")) {
                 assertTrue(plan.contains(state), plan);
             }
@@ -786,8 +798,46 @@ class TrinoPartialAggregationIntegrationTest {
                 var actual = trino.execute(session(true, 1), sql);
                 assertEquals(expected.getTypes(), actual.getTypes(), sql);
                 assertEquals(expected.getMaterializedRows(), actual.getMaterializedRows(), sql);
-                String remote = column.equals("special_d") ? "SUM(special_d)" : "SUM(CAST(" + column + " AS DOUBLE))";
+                String remote = "SUM(" + column + ")";
                 assertTrue(QUERIES.stream().anyMatch(query -> query.contains(remote)), QUERIES.toString());
+            }
+        }
+    }
+
+    /** Checks decimal extrema push down in both modes and preserve exact values and types. */
+    @Test
+    void pushesDecimalExtremaInBothWireFormats() {
+        String previousWire = System.getProperty("decimalWire");
+        try {
+            for (String wire : List.of("arrow", "narrow")) {
+                System.setProperty("decimalWire", wire);
+                String extrema = "min(decimal9), max(decimal18), min(decimal19), max(decimal38)";
+                for (String filter : List.of("", " WHERE id IN (2, 5)", " WHERE id > 100")) {
+                    String sql = "SELECT " + extrema + " FROM grouped" + filter;
+                    var expected = trino.execute(session(false, 4), sql);
+                    QUERIES.clear();
+                    var actual = trino.execute(session(true, 4), sql);
+                    assertEquals(expected.getTypes(), actual.getTypes(), sql);
+                    assertEquals(expected.getMaterializedRows(), actual.getMaterializedRows(), sql);
+                    assertEquals(2, QUERIES.stream().filter(query -> query.contains("MIN(decimal9)")
+                            && query.contains("MAX(decimal18)") && query.contains("MAX(decimal38)")).count(),
+                            QUERIES.toString());
+                }
+                String grouped = "SELECT k, min(price), max(wide_price) FROM %s.test_schema.complete_count GROUP BY k ORDER BY k";
+                var expected = trino.execute(session(false, 4), grouped.formatted("single_flight"));
+                QUERIES.clear();
+                var actual = trino.execute(session(false, 4), grouped.formatted("complete_flight"));
+                assertEquals(expected.getTypes(), actual.getTypes());
+                assertEquals(expected.getMaterializedRows(), actual.getMaterializedRows());
+                assertEquals(new BigDecimal("90071992547409.932"), actual.getMaterializedRows().get(1).getField(2));
+                assertTrue(QUERIES.stream().anyMatch(query -> query.startsWith("/*+ complete_groups(k) */")
+                        && query.contains("MIN(price)") && query.contains("MAX(wide_price)")), QUERIES.toString());
+            }
+        } finally {
+            if (previousWire == null) {
+                System.clearProperty("decimalWire");
+            } else {
+                System.setProperty("decimalWire", previousWire);
             }
         }
     }
@@ -838,6 +888,116 @@ class TrinoPartialAggregationIntegrationTest {
         }
     }
 
+    /** Compares the announced and streamed contracts for numeric aggregates against native Trino. */
+    @Test
+    void auditsRemoteNumericContracts() {
+        String extrema = "SELECT min(decimal9) AS lo9, max(decimal18) AS hi18, "
+                + "min(decimal19) AS lo19, max(decimal38) AS hi38";
+        String filter = " WHERE id IN (0, 1, 3)";
+        var nativeExtrema = trino.execute(session(false, 4), extrema + " FROM single_flight.test_schema.grouped" + filter)
+                .getMaterializedRows().getFirst().getFields();
+        String previousWire = System.getProperty("decimalWire");
+        try {
+            System.setProperty("decimalWire", "arrow");
+            var regular = auditAggregate(extrema + " FROM test_schema.grouped" + filter);
+            assertEquals(regular.planned(), regular.streamed());
+            assertEquals(nativeExtrema, regular.values());
+            assertEquals(List.of("Decimal(9, 2, 128)", "Decimal(18, 2, 128)",
+                    "Decimal(19, 3, 128)", "Decimal(38, 18, 128)"), regular.planned());
+
+            System.setProperty("decimalWire", "narrow");
+            var narrow = auditAggregate(extrema + " FROM test_schema.grouped" + filter);
+            assertEquals(regular.planned(), narrow.planned());
+            assertEquals(List.of("Int(32, true)", "Int(64, true)",
+                    "Decimal(19, 3, 128)", "Decimal(38, 18, 128)"), narrow.streamed());
+            assertEquals(((BigDecimal) nativeExtrema.get(0)).unscaledValue().intValueExact(), narrow.values().get(0));
+            assertEquals(((BigDecimal) nativeExtrema.get(1)).unscaledValue().longValueExact(), narrow.values().get(1));
+            assertEquals(nativeExtrema.subList(2, 4), narrow.values().subList(2, 4));
+            assertEquals("2", narrow.metadata().get(0).get("decimal.scale"));
+            assertEquals("18", narrow.metadata().get(1).get("decimal.precision"));
+        } finally {
+            if (previousWire == null) {
+                System.clearProperty("decimalWire");
+            } else {
+                System.setProperty("decimalWire", previousWire);
+            }
+        }
+
+        var plain = auditAggregate("SELECT SUM(decimal9) AS total FROM test_schema.grouped" + filter);
+        assertEquals(List.of("FloatingPoint(DOUBLE)"), plain.planned());
+        assertEquals(List.of("Decimal(38, 2, 128)"), plain.streamed());
+        String sumAndCount = "SELECT SUM(CAST(decimal9 AS DECIMAL(38,2))) AS total, COUNT(decimal9) AS n";
+        var bounded = auditAggregate(sumAndCount + " FROM test_schema.grouped" + filter);
+        assertEquals(bounded.planned(), bounded.streamed());
+        assertEquals(plain.values().getFirst(), bounded.values().getFirst());
+        assertEquals(3L, bounded.values().getLast());
+        for (String empty : List.of(" WHERE id IN (2, 5)", " WHERE id > 100")) {
+            var result = auditAggregate(sumAndCount + " FROM test_schema.grouped" + empty);
+            assertNull(result.values().getFirst());
+            assertEquals(0L, result.values().getLast());
+        }
+
+        assertEquals(new BigDecimal("0"), trino.execute(session(false, 4),
+                "SELECT SUM(wide) FROM exact_flight.test_schema.exact").getOnlyValue());
+        assertEquals(new BigDecimal("9".repeat(38)), trino.execute(session(false, 4),
+                "SELECT AVG(wide) FROM exact_flight.test_schema.exact WHERE id < 3").getOnlyValue());
+        var cancelled = auditAggregate("SELECT SUM(CAST(wide AS DECIMAL(38,0))) AS total, COUNT(wide) AS n"
+                + " FROM test_schema.exact WHERE id IN (0, 3)");
+        assertEquals(List.of(new BigDecimal("0"), 2L), cancelled.values());
+        var overflow = assertThrows(org.apache.arrow.flight.FlightRuntimeException.class, () -> auditAggregate(
+                "SELECT SUM(CAST(wide AS DECIMAL(38,0))) AS total, COUNT(wide) AS n FROM test_schema.exact WHERE id < 3"));
+        assertTrue(overflow.getMessage().toLowerCase(java.util.Locale.ROOT).contains("overflow")
+                || overflow.getMessage().toLowerCase(java.util.Locale.ROOT).contains("out of range"), overflow::getMessage);
+        assertThrows(org.apache.arrow.flight.FlightRuntimeException.class, () -> auditAggregate(
+                "SELECT FLIGHT_EXACT_SUM(wide) AS total FROM test_schema.exact WHERE id < 3"));
+
+        var floating = auditAggregate("SELECT MAX(mixed_r) AS max_r, MAX(mixed_d) AS max_d, "
+                + "MAX(special_d) AS max_special, MAX(zero_d) AS max_zero "
+                + "FROM test_schema.grouped WHERE id IN (0, 1, 3)");
+        assertEquals(floating.planned(), floating.streamed());
+        assertTrue(Float.isNaN((Float) floating.values().get(0)));
+        assertTrue(Double.isNaN((Double) floating.values().get(1)));
+        var nativeMax = trino.execute(session(false, 4),
+                "SELECT MAX(mixed_r), MAX(mixed_d), MAX(special_d), MAX(zero_d) "
+                + "FROM single_flight.test_schema.grouped WHERE id IN (0, 1, 3)").getMaterializedRows().getFirst();
+        assertEquals(20.0f, nativeMax.getField(0));
+        assertEquals(20.0, nativeMax.getField(1));
+        assertEquals(Double.POSITIVE_INFINITY, nativeMax.getField(2));
+        assertEquals(0.0, ((Number) floating.values().get(3)).doubleValue(), 0.0);
+    }
+
+    /**
+     * Captures the schema from GetFlightInfo and the physical fields and values from DoGet.
+     *
+     * @param sql ungrouped aggregate SQL expected to return one row from one endpoint
+     * @return the observed schemas, metadata and row
+     */
+    private static NumericContract auditAggregate(String sql) {
+        var info = flight.sqlClient().execute(sql);
+        assertEquals(1, info.getEndpoints().size(), sql);
+        var planned = info.getSchema().getFields().stream().map(field -> field.getType().toString()).toList();
+        try (var stream = flight.sqlClient().getStream(info.getEndpoints().getFirst().getTicket())) {
+            assertTrue(stream.next(), sql);
+            var root = stream.getRoot();
+            assertEquals(1, root.getRowCount(), sql);
+            var observed = new NumericContract(planned,
+                    root.getSchema().getFields().stream().map(field -> field.getType().toString()).toList(),
+                    root.getSchema().getFields().stream().map(org.apache.arrow.vector.types.pojo.Field::getMetadata).toList(),
+                    root.getFieldVectors().stream().map(vector -> vector.getObject(0)).toList());
+            assertFalse(stream.next(), sql);
+            System.out.println("NUMERIC CONTRACT " + sql + " " + observed);
+            return observed;
+        } catch (org.apache.arrow.flight.FlightRuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException(sql, e);
+        }
+    }
+
+    /** Planned and observed Arrow fields and a decoded aggregate row. */
+    private record NumericContract(List<String> planned, List<String> streamed,
+                                   List<Map<String, String>> metadata, List<Object> values) { }
+
     /** Checks extrema preserve individual zero signs and remain numerically equal for mixed zero signs. */
     @Test
     void preservesFloatingZeroExtrema() {
@@ -856,15 +1016,15 @@ class TrinoPartialAggregationIntegrationTest {
         }
     }
 
-    /** Checks both local partial overflow and overflow during native final merging fail. */
+    /** Checks native integral SUM reports overflow without sending an aggregate to Flight. */
     @Test
-    void rejectsIntegralSumOverflow() {
+    void leavesIntegralSumOverflowInTrino() {
         for (String column : List.of("overflow_local", "overflow_final")) {
             String sql = "SELECT sum(" + column + ") FROM grouped";
             assertThrows(RuntimeException.class, () -> trino.execute(session(false, 1), sql));
             QUERIES.clear();
             assertThrows(RuntimeException.class, () -> trino.execute(session(true, 1), sql));
-            assertTrue(QUERIES.stream().anyMatch(query -> query.contains("SUM(CAST(" + column)), QUERIES.toString());
+            assertFalse(QUERIES.stream().anyMatch(query -> query.contains("__flight_sum_")), QUERIES.toString());
         }
     }
 

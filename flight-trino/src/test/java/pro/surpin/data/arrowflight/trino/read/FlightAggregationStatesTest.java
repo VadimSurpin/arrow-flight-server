@@ -147,26 +147,6 @@ class FlightAggregationStatesTest {
         }
     }
 
-    /** Checks integer sums remain exact beyond DOUBLE precision and reject BIGINT overflow. */
-    @Test
-    void convertsExactIntegerSums() {
-        try (var allocator = new RootAllocator(); var sums = new DecimalVector("state", allocator, 29, 0)) {
-            sums.allocateNew(2);
-            sums.set(0, new BigDecimal("9007199254740993"));
-            sums.setNull(1);
-            sums.setValueCount(2);
-            try (var root = VectorSchemaRoot.of(sums)) {
-                root.setRowCount(2);
-                var specification = specification(AggregateSpec.Function.SUM);
-                var block = FlightAggregationStates.read(specification, root);
-                assertEquals(9007199254740993L, BIGINT.getLong(block, 0));
-                assertTrue(block.isNull(1));
-                sums.set(0, new BigDecimal("9223372036854775808"));
-                assertThrows(ArithmeticException.class, () -> FlightAggregationStates.read(specification, root));
-            }
-        }
-    }
-
     /** Checks nullable DOUBLE sums and integral extrema preserve their scalar states. */
     @Test
     void readsScalarStates() {
@@ -267,13 +247,51 @@ class FlightAggregationStatesTest {
         }
     }
 
+    /** Checks compact decimal fields require matching type metadata and in-range unscaled values. */
+    @Test
+    void preservesCompactDecimalExtremaStates() {
+        for (int precision : List.of(9, 18)) {
+            var type = createDecimalType(precision, 2);
+            var input = new FlightColumnHandle("v", "v", type);
+            var specification = new AggregateSpec(AggregateSpec.Function.MAX, Optional.of(input),
+                    new FlightColumnHandle("state", "state", type));
+            var field = new org.apache.arrow.vector.types.pojo.Field("state",
+                    new org.apache.arrow.vector.types.pojo.FieldType(true,
+                            new org.apache.arrow.vector.types.pojo.ArrowType.Int(precision == 9 ? 32 : 64, true), null,
+                            java.util.Map.of("decimal.precision", String.valueOf(precision), "decimal.scale", "2")), null);
+            try (var allocator = new RootAllocator();
+                 var vector = (org.apache.arrow.vector.BaseIntVector) field.createVector(allocator);
+                 var batch = VectorSchemaRoot.of(vector)) {
+                vector.allocateNew();
+                vector.setWithPossibleTruncate(0, -1234);
+                vector.setNull(1);
+                batch.setRowCount(2);
+                var result = FlightAggregationStates.read(specification, batch);
+                assertEquals(-1234L, type.getLong(result, 0));
+                assertTrue(result.isNull(1));
+
+                vector.setWithPossibleTruncate(0, precision == 9 ? 1_000_000_000L : 1_000_000_000_000_000_000L);
+                assertThrows(IllegalStateException.class, () -> FlightAggregationStates.read(specification, batch));
+                var wrongScale = createDecimalType(precision, 3);
+                var incompatible = new AggregateSpec(AggregateSpec.Function.MAX,
+                        Optional.of(new FlightColumnHandle("v", "v", wrongScale)),
+                        new FlightColumnHandle("state", "state", wrongScale));
+                assertThrows(IllegalStateException.class, () -> FlightAggregationStates.read(incompatible, batch));
+            }
+        }
+    }
+
     /**
-     * Creates a supported integral-input contract.
+     * Creates a supported numeric contract.
      *
      * @param function logical aggregate
      * @return aggregate specification
      */
     private static AggregateSpec specification(AggregateSpec.Function function) {
+        if (function == AggregateSpec.Function.SUM) {
+            return new AggregateSpec(function, Optional.of(DOUBLE_INPUT),
+                    new FlightColumnHandle("state", "state", DOUBLE));
+        }
         return new AggregateSpec(function, Optional.of(LONG_INPUT),
                 new FlightColumnHandle("state", "state", function == AggregateSpec.Function.AVG ? AVERAGE_TYPE : BIGINT));
     }

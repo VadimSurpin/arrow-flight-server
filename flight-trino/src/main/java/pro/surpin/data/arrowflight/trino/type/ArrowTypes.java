@@ -31,6 +31,8 @@ import java.util.List;
 public final class ArrowTypes {
     private static final int MAX_DECIMAL_PRECISION = 38;
     private static final int UNSIGNED_BIGINT_PRECISION = 20;
+    static final String DECIMAL_PRECISION_KEY = "decimal.precision";
+    static final String DECIMAL_SCALE_KEY = "decimal.scale";
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
 
     /** Prevents construction of a utility class. */
@@ -56,6 +58,10 @@ public final class ArrowTypes {
     public static Optional<Type> toTrino(Field field, io.trino.spi.type.TypeManager manager) {
         if (field.getDictionary() != null || field.getMetadata().containsKey("ARROW:extension:name")) {
             return Optional.empty();
+        }
+        if (field.getMetadata().containsKey(DECIMAL_PRECISION_KEY)
+                || field.getMetadata().containsKey(DECIMAL_SCALE_KEY)) {
+            return narrowDecimal(field);
         }
         String logical = field.getMetadata().get("arrowflight:logical_type");
         if (logical != null) {
@@ -110,6 +116,29 @@ public final class ArrowTypes {
 
             default -> null;
         });
+    }
+
+    /**
+     * Maps Flight's compact signed integer decimal fields.
+     *
+     * @param field field carrying precision and scale metadata
+     * @return the decimal type, or empty when the metadata or width is invalid
+     */
+    private static Optional<Type> narrowDecimal(Field field) {
+        if (!(field.getType() instanceof ArrowType.Int integer) || !integer.getIsSigned()) {
+            return Optional.empty();
+        }
+        try {
+            int precision = Integer.parseInt(field.getMetadata().get(DECIMAL_PRECISION_KEY));
+            int scale = Integer.parseInt(field.getMetadata().get(DECIMAL_SCALE_KEY));
+            if (precision >= 1 && precision <= 18 && scale >= 0 && scale <= precision
+                    && integer.getBitWidth() == (precision <= 9 ? 32 : 64)) {
+                return Optional.of(DecimalType.createDecimalType(precision, scale));
+            }
+        } catch (NumberFormatException ignored) {
+            return Optional.empty();
+        }
+        return Optional.empty();
     }
 
     /**

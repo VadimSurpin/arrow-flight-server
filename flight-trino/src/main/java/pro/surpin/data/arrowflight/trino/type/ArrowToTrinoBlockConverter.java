@@ -339,6 +339,19 @@ public final class ArrowToTrinoBlockConverter {
      * @return cell writer
      */
     private static CellWriter decimalWriter(DecimalType type, FieldVector vector) {
+        var metadata = vector.getField().getMetadata();
+        if (metadata.containsKey(ArrowTypes.DECIMAL_PRECISION_KEY) || metadata.containsKey(ArrowTypes.DECIMAL_SCALE_KEY)) {
+            if (!(vector instanceof BaseIntVector values) || ArrowTypes.toTrino(vector.getField()).filter(type::equals).isEmpty()) {
+                throw new IllegalArgumentException("Invalid Flight compact decimal field: " + vector.getField());
+            }
+            return (builder, row) -> {
+                long unscaled = values.getValueAsLong(row);
+                if (BigDecimal.valueOf(unscaled).precision() > type.getPrecision()) {
+                    throw new IllegalStateException("Flight compact decimal exceeds declared precision");
+                }
+                type.writeLong(builder, unscaled);
+            };
+        }
         return (builder, row) -> {
             BigInteger unscaled = decimal(vector, row)
                     .setScale(type.getScale(), RoundingMode.HALF_UP).unscaledValue();
