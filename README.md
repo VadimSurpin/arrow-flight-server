@@ -18,4 +18,4 @@ FLIGHT_ALLOW_INSECURE=true java \
 
 The development endpoint is `grpc+tcp://127.0.0.1:32010` and the sample table is `test_schema.test_table`. [Run your first query and connect your own data](docs/user_guides/querying-parquet.md).
 
-[Trino](docs/integrations/trino.md) · [StarRocks](docs/integrations/starrocks.md) · [Roadmap](docs/roadmap/README.md)
+[Architecture](docs/architecture/README.md) · [Trino](docs/integrations/trino.md) · [StarRocks](docs/integrations/starrocks.md) · [Roadmap](docs/roadmap/README.md)

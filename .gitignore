@@ -65,3 +65,4 @@ benchmark-results.json
 
 # PNG images
 *.[pP][nN][gG]
+!/docs/architecture/sql-query-presentation.png
