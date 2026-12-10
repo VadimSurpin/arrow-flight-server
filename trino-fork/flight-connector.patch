@@ -85,7 +85,31 @@ diff --git a/core/trino-main/src/main/java/io/trino/sql/planner/PlanOptimizers.j
  import io.trino.sql.planner.iterative.rule.PushPartialAggregationThroughExchange;
  import io.trino.sql.planner.iterative.rule.PushPartialAggregationThroughJoin;
  import io.trino.sql.planner.iterative.rule.PushPredicateIntoTableScan;
-@@ -989,6 +990,12 @@
+@@ -214,6 +215,7 @@
+ import io.trino.sql.planner.iterative.rule.ReplaceWindowWithRowNumber;
+ import io.trino.sql.planner.iterative.rule.RewriteSpatialPartitioningAggregation;
+ import io.trino.sql.planner.iterative.rule.RewriteTableFunctionToTableScan;
++import io.trino.sql.planner.iterative.rule.ShareFlightCountScans;
+ import io.trino.sql.planner.iterative.rule.SimplifyCountOverConstant;
+ import io.trino.sql.planner.iterative.rule.SimplifyExpressions;
+ import io.trino.sql.planner.iterative.rule.SimplifyFilterPredicate;
+@@ -406,6 +408,15 @@
+                         ImmutableSet.<Rule<?>>builder()
+                                 .addAll(new CanonicalizeExpressions(plannerContext).rules())
+                                 .add(new OptimizeRowPattern())
++                                .build()),
++                new IterativeOptimizer(
++                        plannerContext,
++                        ruleStats,
++                        statsCalculator,
++                        costCalculator,
++                        ImmutableSet.<Rule<?>>builder()
++                                .addAll(simplifyOptimizerRules)
++                                .add(new ShareFlightCountScans())
+                                 .build()),
+                 new IterativeOptimizer(
+                         plannerContext,
+@@ -989,6 +1000,12 @@
                  ImmutableSet.of(
                          new AddIntermediateAggregations(),
                          new RemoveRedundantIdentityProjections())));
@@ -98,11 +122,238 @@ diff --git a/core/trino-main/src/main/java/io/trino/sql/planner/PlanOptimizers.j
          // DO NOT add optimizers that change the plan shape (computations) after this point
  
          // Precomputed hashes - this assumes that partitioning will not change
+diff --git a/core/trino-main/src/main/java/io/trino/sql/planner/iterative/rule/ShareFlightCountScans.java b/core/trino-main/src/main/java/io/trino/sql/planner/iterative/rule/ShareFlightCountScans.java
+new file mode 100644
+--- /dev/null
++++ b/core/trino-main/src/main/java/io/trino/sql/planner/iterative/rule/ShareFlightCountScans.java
+@@ -0,0 +1,222 @@
++/*
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package io.trino.sql.planner.iterative.rule;
++
++import io.trino.Session;
++import io.trino.matching.Captures;
++import io.trino.matching.Pattern;
++import io.trino.spi.connector.ColumnHandle;
++import io.trino.spi.predicate.TupleDomain;
++import io.trino.sql.ir.Comparison;
++import io.trino.sql.ir.Constant;
++import io.trino.sql.ir.Expression;
++import io.trino.sql.ir.IsNull;
++import io.trino.sql.ir.Logical;
++import io.trino.sql.ir.Reference;
++import io.trino.sql.planner.Symbol;
++import io.trino.sql.planner.iterative.Rule;
++import io.trino.sql.planner.plan.AggregationNode;
++import io.trino.sql.planner.plan.Assignments;
++import io.trino.sql.planner.plan.EnforceSingleRowNode;
++import io.trino.sql.planner.plan.FilterNode;
++import io.trino.sql.planner.plan.JoinNode;
++import io.trino.sql.planner.plan.PlanNode;
++import io.trino.sql.planner.plan.ProjectNode;
++import io.trino.sql.planner.plan.TableScanNode;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import java.util.Set;
++
++import static io.trino.SystemSessionProperties.isAllowPushdownIntoConnectors;
++import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
++import static io.trino.spi.type.BooleanType.BOOLEAN;
++import static io.trino.spi.type.StandardTypes.BIGINT;
++import static io.trino.spi.type.StandardTypes.INTEGER;
++import static io.trino.spi.type.StandardTypes.SMALLINT;
++import static io.trino.spi.type.StandardTypes.TINYINT;
++import static io.trino.sql.ir.Logical.Operator.AND;
++import static io.trino.sql.ir.Logical.Operator.OR;
++import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
++import static io.trino.sql.planner.plan.AggregationNode.globalAggregation;
++import static io.trino.sql.planner.plan.JoinType.INNER;
++import static io.trino.sql.planner.plan.Patterns.join;
++
++/** Replaces two scalar counts of the same raw Flight table with one scan and two masks. */
++public final class ShareFlightCountScans
++        implements Rule<JoinNode>
++{
++    private static final Pattern<JoinNode> PATTERN = join()
++            .matching(node -> node.getType() == INNER && node.getCriteria().isEmpty() && node.getFilter().isEmpty());
++    private static final Constant TRUE = new Constant(BOOLEAN, true);
++    private static final Set<String> INTEGRAL_TYPES = Set.of(TINYINT, SMALLINT, INTEGER, BIGINT);
++
++    @Override
++    public Pattern<JoinNode> getPattern()
++    {
++        return PATTERN;
++    }
++
++    @Override
++    public boolean isEnabled(Session session)
++    {
++        return isAllowPushdownIntoConnectors(session);
++    }
++
++    @Override
++    public Result apply(JoinNode node, Captures captures, Context context)
++    {
++        if (node.getLeftOutputSymbols().size() != 1 || node.getRightOutputSymbols().size() != 1) {
++            return Result.empty();
++        }
++        Symbol leftOutput = node.getLeftOutputSymbols().getFirst();
++        Symbol rightOutput = node.getRightOutputSymbols().getFirst();
++        Optional<Branch> left = branch(node.getLeft(), leftOutput, context);
++        Optional<Branch> right = branch(node.getRight(), rightOutput, context);
++        if (left.isEmpty() || right.isEmpty() || !left.get().scan().getTable().equals(right.get().scan().getTable())) {
++            return Result.empty();
++        }
++
++        Map<ColumnHandle, Symbol> shared = new LinkedHashMap<>();
++        left.get().scan().getAssignments().forEach((symbol, column) -> shared.putIfAbsent(column, symbol));
++        right.get().scan().getAssignments().forEach((symbol, column) -> shared.putIfAbsent(column, symbol));
++        Optional<Expression> leftPredicate = predicate(left.get().predicate(), left.get().scan().getAssignments(), shared);
++        Optional<Expression> rightPredicate = predicate(right.get().predicate(), right.get().scan().getAssignments(), shared);
++        if (leftPredicate.isEmpty() || rightPredicate.isEmpty()) {
++            return Result.empty();
++        }
++
++        Map<Symbol, ColumnHandle> assignments = new LinkedHashMap<>();
++        shared.forEach((column, symbol) -> assignments.put(symbol, column));
++        TableScanNode scan = new TableScanNode(context.getIdAllocator().getNextId(), left.get().scan().getTable(),
++                List.copyOf(assignments.keySet()), assignments, TupleDomain.all(), Optional.empty(), false, Optional.empty());
++        Expression leftCondition = leftPredicate.get();
++        Expression rightCondition = rightPredicate.get();
++        PlanNode source = scan;
++        if (!leftCondition.equals(TRUE) && !rightCondition.equals(TRUE)) {
++            source = new FilterNode(context.getIdAllocator().getNextId(), source, new Logical(OR, List.of(leftCondition, rightCondition)));
++        }
++        Symbol leftMask = context.getSymbolAllocator().newSymbol("flight_count_mask", BOOLEAN);
++        Symbol rightMask = context.getSymbolAllocator().newSymbol("flight_count_mask", BOOLEAN);
++        ProjectNode masks = new ProjectNode(context.getIdAllocator().getNextId(), source, Assignments.builder()
++                .putIdentities(scan.getOutputSymbols())
++                .put(leftMask, leftCondition)
++                .put(rightMask, rightCondition)
++                .build());
++        Map<Symbol, AggregationNode.Aggregation> counts = new LinkedHashMap<>();
++        counts.put(leftOutput, masked(left.get().count(), leftMask));
++        counts.put(rightOutput, masked(right.get().count(), rightMask));
++        return Result.ofPlanNode(AggregationNode.singleAggregation(node.getId(), masks, counts, globalAggregation()));
++    }
++
++    /** Resolves a scalar, unmodified built-in count and its raw scan. */
++    private static Optional<Branch> branch(PlanNode source, Symbol output, Context context)
++    {
++        PlanNode node = context.getLookup().resolve(source);
++        while (true) {
++            if (node instanceof EnforceSingleRowNode enforce) {
++                node = context.getLookup().resolve(enforce.getSource());
++            }
++            else if (node instanceof ProjectNode project && project.getAssignments().get(output) instanceof Reference reference) {
++                output = Symbol.from(reference);
++                node = context.getLookup().resolve(project.getSource());
++            }
++            else {
++                break;
++            }
++        }
++        if (!(node instanceof AggregationNode aggregation) || aggregation.getStep() != SINGLE ||
++                !aggregation.hasSingleGlobalAggregation() || aggregation.getAggregations().size() != 1 ||
++                aggregation.getGroupIdSymbol().isPresent() || aggregation.getHashSymbol().isPresent()) {
++            return Optional.empty();
++        }
++        AggregationNode.Aggregation count = aggregation.getAggregations().get(output);
++        if (count == null || !isBuiltinFunctionName(count.getResolvedFunction().signature().getName()) ||
++                !count.getResolvedFunction().signature().getName().getFunctionName().equals("count") ||
++                !count.getArguments().isEmpty() || count.isDistinct() || count.getFilter().isPresent() ||
++                count.getOrderingScheme().isPresent() || count.getMask().isPresent()) {
++            return Optional.empty();
++        }
++        node = context.getLookup().resolve(aggregation.getSource());
++        List<Expression> filters = new ArrayList<>();
++        while (true) {
++            if (node instanceof FilterNode filter) {
++                filters.add(filter.getPredicate());
++                node = context.getLookup().resolve(filter.getSource());
++            }
++            else if (node instanceof ProjectNode project && project.isIdentity()) {
++                node = context.getLookup().resolve(project.getSource());
++            }
++            else {
++                break;
++            }
++        }
++        if (!(node instanceof TableScanNode scan) || scan.isUpdateTarget() || !scan.getEnforcedConstraint().isAll() ||
++                scan.getUseConnectorNodePartitioning().orElse(false) || !scan.getTable().connectorHandle().supportsScanSharing()) {
++            return Optional.empty();
++        }
++        return Optional.of(new Branch(scan, filters.isEmpty() ? TRUE :
++                filters.size() == 1 ? filters.getFirst() : new Logical(AND, filters), count));
++    }
++
++    /** Accepts only predicates with total, deterministic operations over physical integral columns. */
++    private static Optional<Expression> predicate(Expression expression, Map<Symbol, ColumnHandle> columns, Map<ColumnHandle, Symbol> shared)
++    {
++        return switch (expression) {
++            case Constant constant when constant.type().equals(BOOLEAN) -> Optional.of(constant);
++            case Comparison comparison -> {
++                Optional<Expression> left = operand(comparison.left(), columns, shared);
++                Optional<Expression> right = operand(comparison.right(), columns, shared);
++                yield left.flatMap(value -> right.map(other -> new Comparison(comparison.operator(), value, other)));
++            }
++            case IsNull isNull -> operand(isNull.value(), columns, shared).map(IsNull::new);
++            case Logical logical -> {
++                List<Expression> terms = new ArrayList<>();
++                for (Expression term : logical.terms()) {
++                    predicate(term, columns, shared).ifPresent(terms::add);
++                }
++                yield terms.size() == logical.terms().size() ? Optional.of(new Logical(logical.operator(), terms)) : Optional.empty();
++            }
++            default -> Optional.empty();
++        };
++    }
++
++    /** Rebinds an integral operand to the shared scan. */
++    private static Optional<Expression> operand(Expression expression, Map<Symbol, ColumnHandle> columns, Map<ColumnHandle, Symbol> shared)
++    {
++        if (!INTEGRAL_TYPES.contains(expression.type().getTypeSignature().getBase())) {
++            return Optional.empty();
++        }
++        return switch (expression) {
++            case Constant constant -> Optional.of(constant);
++            case Reference reference -> Optional.ofNullable(columns.get(Symbol.from(reference)))
++                    .map(shared::get)
++                    .map(Symbol::toSymbolReference);
++            default -> Optional.empty();
++        };
++    }
++
++    /** Builds a count that updates only when its branch predicate is true. */
++    private static AggregationNode.Aggregation masked(AggregationNode.Aggregation count, Symbol mask)
++    {
++        return new AggregationNode.Aggregation(count.getResolvedFunction(), List.of(), false,
++                Optional.empty(), Optional.empty(), Optional.of(mask));
++    }
++
++    /** A scalar count and the predicate applied before counting. */
++    private record Branch(TableScanNode scan, Expression predicate, AggregationNode.Aggregation count) {}
++}
 diff --git a/core/trino-main/src/main/java/io/trino/sql/planner/iterative/rule/PushPartialAggregationIntoTableScan.java b/core/trino-main/src/main/java/io/trino/sql/planner/iterative/rule/PushPartialAggregationIntoTableScan.java
 new file mode 100644
 --- /dev/null
 +++ b/core/trino-main/src/main/java/io/trino/sql/planner/iterative/rule/PushPartialAggregationIntoTableScan.java
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,221 @@
 +/*
 + * Licensed under the Apache License, Version 2.0 (the "License");
 + * you may not use this file except in compliance with the License.
@@ -121,17 +372,17 @@ new file mode 100644
 +import com.google.common.collect.ImmutableList;
 +import com.google.common.collect.ImmutableMap;
 +import io.trino.Session;
-+import io.trino.matching.Capture;
 +import io.trino.matching.Captures;
 +import io.trino.matching.Pattern;
 +import io.trino.spi.connector.AggregateFunction;
 +import io.trino.spi.connector.Assignment;
 +import io.trino.spi.connector.ColumnHandle;
-+import io.trino.spi.expression.Variable;
++import io.trino.spi.expression.ConnectorExpression;
 +import io.trino.spi.predicate.TupleDomain;
 +import io.trino.spi.type.RowType;
 +import io.trino.spi.type.Type;
 +import io.trino.sql.PlannerContext;
++import io.trino.sql.ir.Expression;
 +import io.trino.sql.ir.Reference;
 +import io.trino.sql.planner.ConnectorExpressionTranslator;
 +import io.trino.sql.planner.Symbol;
@@ -148,24 +399,19 @@ new file mode 100644
 +import java.util.Optional;
 +
 +import static io.trino.SystemSessionProperties.isAllowPushdownIntoConnectors;
-+import static io.trino.matching.Capture.newCapture;
 +import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 +import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 +import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 +import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 +import static io.trino.sql.planner.plan.Patterns.aggregation;
-+import static io.trino.sql.planner.plan.Patterns.source;
-+import static io.trino.sql.planner.plan.Patterns.tableScan;
 +import static java.util.Objects.requireNonNull;
 +
 +/** Replaces supported aggregations with connector-produced intermediate states. */
 +public final class PushPartialAggregationIntoTableScan
 +        implements Rule<AggregationNode>
 +{
-+    private static final Capture<TableScanNode> TABLE_SCAN = newCapture();
 +    private static final Pattern<AggregationNode> PATTERN = aggregation()
-+            .matching(node -> node.getStep() == PARTIAL || node.getStep() == SINGLE)
-+            .with(source().matching(tableScan().capturedAs(TABLE_SCAN)));
++            .matching(node -> node.getStep() == PARTIAL || node.getStep() == SINGLE);
 +
 +    private final PlannerContext plannerContext;
 +
@@ -205,9 +451,25 @@ new file mode 100644
 +            return Result.empty();
 +        }
 +
-+        TableScanNode scan = captures.get(TABLE_SCAN);
++        PlanNode source = context.getLookup().resolve(node.getSource());
++        ProjectNode project = source instanceof ProjectNode projection ? projection : null;
++        if (project != null) {
++            source = context.getLookup().resolve(project.getSource());
++        }
++        if (!(source instanceof TableScanNode scan)) {
++            return Result.empty();
++        }
 +        Map<String, ColumnHandle> inputs = new HashMap<>();
 +        scan.getAssignments().forEach((symbol, column) -> inputs.put(symbol.name(), column));
++        Map<Symbol, ColumnHandle> groups = new HashMap<>();
++        for (Symbol group : node.getGroupingKeys()) {
++            Expression expression = project == null ? group.toSymbolReference() : project.getAssignments().get(group);
++            if (!(expression instanceof Reference reference) || !inputs.containsKey(reference.name())) {
++                return Result.empty();
++            }
++            groups.put(group, inputs.get(reference.name()));
++        }
++        var translator = new ConnectorExpressionTranslator.SqlToConnectorExpressionTranslator(context.getSession(), true);
 +        List<Map.Entry<Symbol, AggregationNode.Aggregation>> entries = List.copyOf(node.getAggregations().entrySet());
 +        ImmutableList.Builder<Type> stateTypes = ImmutableList.builder();
 +        ImmutableList.Builder<AggregateFunction> functions = ImmutableList.builder();
@@ -225,16 +487,26 @@ new file mode 100644
 +                return Result.empty();
 +            }
 +            stateTypes.add(stateType);
++            ImmutableList.Builder<ConnectorExpression> arguments = ImmutableList.builder();
++            for (Expression argument : aggregation.getArguments()) {
++                var value = translateInput(translator, project, Symbol.from((Reference) argument));
++                if (value.isEmpty()) {
++                    return Result.empty();
++                }
++                arguments.add(value.orElseThrow());
++            }
++            var filter = aggregation.getFilter().or(aggregation::getMask);
++            Optional<ConnectorExpression> translatedFilter = filter.flatMap(symbol -> translateInput(translator, project, symbol));
++            if (filter.isPresent() && translatedFilter.isEmpty()) {
++                return Result.empty();
++            }
 +            functions.add(new AggregateFunction(signature.getName().getFunctionName(), signature.getReturnType(),
-+                    aggregation.getArguments().stream().map(Reference.class::cast)
-+                            .map(argument -> (io.trino.spi.expression.ConnectorExpression) new Variable(argument.name(), argument.type())).toList(),
-+                    List.of(), false, aggregation.getFilter().or(aggregation::getMask)
-+                            .map(symbol -> new Variable(symbol.name(), symbol.type()))));
++                    arguments.build(), List.of(), false, translatedFilter));
 +        }
 +        List<Type> types = stateTypes.build();
 +        var result = plannerContext.getMetadata().applyPartialAggregation(context.getSession(), scan.getTable(),
 +                functions.build(), inputs,
-+                List.of(node.getGroupingKeys().stream().map(scan.getAssignments()::get).toList()), types);
++                List.of(node.getGroupingKeys().stream().map(groups::get).toList()), types);
 +        if (result.isEmpty()) {
 +            return Result.empty();
 +        }
@@ -256,7 +528,7 @@ new file mode 100644
 +
 +        Assignments.Builder projections = Assignments.builder();
 +        for (Symbol group : node.getGroupingKeys()) {
-+            ColumnHandle column = scan.getAssignments().get(group);
++            ColumnHandle column = groups.get(group);
 +            ColumnHandle mapped = result.orElseThrow().getGroupingColumnMapping().getOrDefault(column, column);
 +            Symbol output = columnSymbols.get(mapped);
 +            if (output == null || !output.type().equals(group.type())) {
@@ -286,6 +558,22 @@ new file mode 100644
 +        return Result.ofPlanNode(new AggregationNode(node.getId(), pushed, finalAggregations.buildOrThrow(),
 +                node.getGroupingSets(), List.of(), FINAL, Optional.empty(), Optional.empty()));
 +    }
++
++    /**
++     * Translates an input from the optional projection directly above the physical scan.
++     *
++     * @param translator SQL expression translator
++     * @param project projection above the scan, or null for a direct scan
++     * @param symbol aggregate input symbol
++     * @return the complete expression, when translatable
++     */
++    private static Optional<ConnectorExpression> translateInput(
++            ConnectorExpressionTranslator.SqlToConnectorExpressionTranslator translator, ProjectNode project, Symbol symbol)
++    {
++        Expression expression = project == null ? symbol.toSymbolReference() : project.getAssignments().get(symbol);
++        return expression == null ? Optional.empty() : translator.process(expression);
++    }
++
 +}
 diff --git a/core/trino-main/src/main/java/io/trino/sql/planner/sanity/ValidateAggregationsWithDefaultValues.java b/core/trino-main/src/main/java/io/trino/sql/planner/sanity/ValidateAggregationsWithDefaultValues.java
 --- a/core/trino-main/src/main/java/io/trino/sql/planner/sanity/ValidateAggregationsWithDefaultValues.java
@@ -407,7 +695,7 @@ diff --git a/core/trino-main/src/main/java/io/trino/operator/aggregation/Decimal
 diff --git a/core/trino-spi/src/main/java/io/trino/spi/connector/ConnectorTableHandle.java b/core/trino-spi/src/main/java/io/trino/spi/connector/ConnectorTableHandle.java
 --- a/core/trino-spi/src/main/java/io/trino/spi/connector/ConnectorTableHandle.java
 +++ b/core/trino-spi/src/main/java/io/trino/spi/connector/ConnectorTableHandle.java
-@@ -19,4 +19,23 @@
+@@ -19,4 +19,33 @@
   */
  public interface ConnectorTableHandle
  {
@@ -427,6 +715,16 @@ diff --git a/core/trino-spi/src/main/java/io/trino/spi/connector/ConnectorTableH
 +     * @return whether CASE and COALESCE may be offered to this connector
 +     */
 +    default boolean supportsConditionalExpressionPushdown()
++    {
++        return false;
++    }
++
++    /**
++     * Indicates whether the connector permits combining reads of this raw table.
++     *
++     * @return whether the planner may share the scan
++     */
++    default boolean supportsScanSharing()
 +    {
 +        return false;
 +    }

@@ -66,8 +66,10 @@ class FlightPartialAggregationTest {
         var aggregate = new AggregateFunction("count", BIGINT, List.of(), List.of(), false,
                 Optional.of(new Variable("mask", mask.type())));
         var metadata = new FlightMetadata(mock(FlightService.class));
-        assertTrue(metadata.applyPartialAggregation(session(true), TABLE, List.of(aggregate),
-                Map.of("k", KEY, "mask", mask), List.of(List.of(KEY)), List.of(BIGINT)).isEmpty());
+        var result = metadata.applyPartialAggregation(session(true), TABLE, List.of(aggregate),
+                Map.of("k", KEY, "mask", mask), List.of(List.of(KEY)), List.of(BIGINT)).orElseThrow();
+        assertEquals("SELECT Key, COUNT(CASE WHEN Mask THEN 1 END) AS __flight_count_0 FROM S.T GROUP BY Key",
+                FlightQueries.select((FlightTableHandle) result.getHandle(), ""));
         var invalid = new AggregateFunction("count", BIGINT, List.of(), List.of(), false,
                 Optional.of(new Variable("k", BIGINT)));
         assertTrue(metadata.applyPartialAggregation(session(true), TABLE, List.of(invalid), INPUTS,
@@ -258,7 +260,7 @@ class FlightPartialAggregationTest {
         }
     }
 
-    /** Checks restored expression and aggregate-mask contracts remain native on main. */
+    /** Checks unsupported computed inputs and distinct counts with masks remain native. */
     @Test
     void declinesComputedInputsAndAggregateMasks() {
         FlightMetadata metadata = new FlightMetadata(mock(FlightService.class));
@@ -267,9 +269,9 @@ class FlightPartialAggregationTest {
                 List.of(aggregate("sum", BIGINT, "v", BIGINT)), Map.of("v", expression),
                 List.of(List.of()), List.of(BIGINT)).isEmpty());
         var mask = new FlightColumnHandle("mask", "mask", io.trino.spi.type.BooleanType.BOOLEAN);
-        var masked = new AggregateFunction("count", BIGINT, List.of(), List.of(), false,
+        var distinct = new AggregateFunction("count", BIGINT, List.of(new Variable("k", BIGINT)), List.of(), true,
                 Optional.of(new Variable("mask", mask.type())));
-        assertTrue(metadata.applyPartialAggregation(session(true), TABLE, List.of(masked), Map.of("mask", mask),
+        assertTrue(metadata.applyPartialAggregation(session(true), TABLE, List.of(distinct), Map.of("k", KEY, "mask", mask),
                 List.of(List.of()), List.of(BIGINT)).isEmpty());
         assertTrue(!TABLE.supportsConditionalExpressionPushdown());
         for (Type type : List.of(io.trino.spi.type.CharType.createCharType(4), io.trino.spi.type.UuidType.UUID)) {
@@ -382,7 +384,7 @@ class FlightPartialAggregationTest {
     @Test
     void rejectsIncompatibleNumericStates() {
         FlightMetadata metadata = new FlightMetadata(mock(FlightService.class));
-        for (Type type : List.of(VARCHAR, DATE, io.trino.spi.type.BooleanType.BOOLEAN, VARBINARY,
+        for (Type type : List.of(VARCHAR, io.trino.spi.type.BooleanType.BOOLEAN, VARBINARY,
                 io.trino.spi.type.CharType.createCharType(3), io.trino.spi.type.UuidType.UUID,
                 new io.trino.spi.type.ArrayType(BIGINT),
                 io.trino.spi.type.TimeWithTimeZoneType.createTimeWithTimeZoneType(6))) {

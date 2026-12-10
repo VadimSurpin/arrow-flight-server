@@ -56,11 +56,26 @@ public final class FlightQueries {
                 .map(list -> list.stream().map(FlightColumnHandle::remoteName).toList())
                 .orElse(List.of());
         String where = FlightFilters.toExpr(table.constraint()).map(renderer::render).orElse(null);
+        if (!table.predicates().isEmpty()) {
+            var conjuncts = table.predicates();
+            int first = where == null ? 1 : 0;
+            StringBuilder combined = new StringBuilder("(".repeat(conjuncts.size() - first));
+            combined.append(where == null ? conjuncts.getFirst() : where);
+            for (int index = first; index < conjuncts.size(); index++) {
+                combined.append(") AND (").append(conjuncts.get(index)).append(')');
+            }
+            where = combined.toString();
+        }
         if (predicate != null) {
             where = where == null ? predicate : "(" + where + ") AND (" + predicate + ")";
         }
         if (table.aggregation().isPresent()) {
             var aggregation = table.aggregation().orElseThrow();
+            if (where == null && aggregation.groupingColumns().isEmpty()
+                    && aggregation.aggregates().stream().anyMatch(aggregate -> aggregate.filter().isPresent())) {
+                // Force row evaluation: footer statistics cannot evaluate an aggregate mask.
+                where = "TRUE";
+            }
             List<String> expressions = new ArrayList<>(aggregation.groupingColumns().stream()
                     .map(column -> renderer.quoteIdentifier(column.remoteName())).toList());
             aggregation.aggregates().forEach(aggregate -> aggregate.remoteAggregates().forEach(remote -> {
@@ -70,7 +85,9 @@ public final class FlightQueries {
                             var mask = aggregate.filter().get();
                             String condition = mask.expression() == null ? renderer.quoteIdentifier(mask.remoteName()) : mask.expression();
                             input = "CASE WHEN " + condition + " THEN " + (input.equals("*") ? "1" : input) + " END";
-                            if (remote.input().isPresent() && remote.input().get().type() instanceof io.trino.spi.type.DecimalType decimal) {
+                            if (remote.function() == pro.surpin.data.arrowflight.trino.metadata.AggregateSpec.RemoteFunction.SUM
+                                    && remote.input().isPresent()
+                                    && remote.input().get().type() instanceof io.trino.spi.type.DecimalType decimal) {
                                 input = "CAST(" + input + " AS DECIMAL(" + decimal.getPrecision() + "," + decimal.getScale() + "))";
                             }
                         }

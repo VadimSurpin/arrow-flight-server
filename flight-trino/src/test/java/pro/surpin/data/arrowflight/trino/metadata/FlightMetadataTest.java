@@ -58,6 +58,48 @@ class FlightMetadataTest {
     private FlightService service;
     private FlightMetadata metadata;
 
+    /** Checks conjunctions keep unsupported predicates and repeated application leaves the scan stable. */
+    @Test
+    void pushesSafeConjunctsAndKeepsResiduals() {
+        var booleanType = io.trino.spi.type.BooleanType.BOOLEAN;
+        var id = new FlightColumnHandle("id", "ID", BigintType.BIGINT);
+        var other = new FlightColumnHandle("other", "Other", BigintType.BIGINT);
+        var columns = Map.<String, ColumnHandle>of("id", id, "other", other);
+        var left = new Variable("id", id.type());
+        var right = new Variable("other", other.type());
+        var comparison = new io.trino.spi.expression.Call(booleanType,
+                io.trino.spi.expression.StandardFunctions.LESS_THAN_OPERATOR_FUNCTION_NAME, List.of(left, right));
+        var unsupported = new io.trino.spi.expression.Call(booleanType,
+                new io.trino.spi.expression.FunctionName("unsupported"), List.of(left));
+        var expression = new io.trino.spi.expression.Call(booleanType,
+                io.trino.spi.expression.StandardFunctions.AND_FUNCTION_NAME, List.of(comparison, unsupported));
+        var handle = FlightTableHandle.of(new SchemaTableName("s", "orders"), "s", "orders");
+        var constraint = new Constraint(TupleDomain.all(), expression, columns);
+        var result = metadata.applyFilter(SESSION, handle, constraint).orElseThrow();
+        var pushed = (FlightTableHandle) result.getHandle();
+        assertEquals(List.of("(\"ID\" < \"Other\")"), pushed.predicates());
+        assertEquals(Optional.of(unsupported), result.getRemainingExpression());
+        assertTrue(metadata.applyFilter(SESSION, pushed, constraint).isEmpty());
+
+        var disjunction = new io.trino.spi.expression.Call(booleanType,
+                io.trino.spi.expression.StandardFunctions.OR_FUNCTION_NAME, List.of(comparison, unsupported));
+        assertTrue(metadata.applyFilter(SESSION, handle, new Constraint(TupleDomain.all(), disjunction, columns)).isEmpty());
+    }
+
+    /** Checks LIKE literals are escaped for SQL while retaining their wildcard characters. */
+    @Test
+    void pushesLikeWithSqlQuoting() {
+        var type = VarcharType.VARCHAR;
+        var column = new FlightColumnHandle("name", "Name", type);
+        var pattern = new io.trino.spi.expression.Constant(io.airlift.slice.Slices.utf8Slice("a'%_"), type);
+        var like = new io.trino.spi.expression.Call(io.trino.spi.type.BooleanType.BOOLEAN,
+                io.trino.spi.expression.StandardFunctions.LIKE_FUNCTION_NAME, List.of(new Variable("name", type), pattern));
+        var table = FlightTableHandle.of(new SchemaTableName("s", "orders"), "s", "orders");
+        var result = metadata.applyFilter(SESSION, table,
+                new Constraint(TupleDomain.all(), like, Map.of("name", column))).orElseThrow();
+        assertEquals(List.of("(\"Name\" LIKE 'a''%_')"), ((FlightTableHandle) result.getHandle()).predicates());
+    }
+
     /** Checks computed projections and their domain filters stay in Trino on main. */
     @Test
     void retainsComputedProjectionWithoutPushingAliasFilter() {

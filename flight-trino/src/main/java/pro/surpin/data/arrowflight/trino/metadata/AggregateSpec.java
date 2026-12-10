@@ -119,7 +119,9 @@ public record AggregateSpec(@JsonProperty("function") Function function,
      * @return whether the server supports the required SQL and exact value transport
      */
     public boolean supportedByServer() {
-        if (filter.isPresent() || input.filter(column -> column.expression() != null).isPresent()) {
+        if (filter.isPresent() && (function == Function.MIN || function == Function.MAX)
+                || input.filter(column -> column.expression() != null
+                        && (function != Function.SUM || !DOUBLE.equals(column.type()))).isPresent()) {
             return false;
         }
         Type type = input.map(FlightColumnHandle::type).orElse(null);
@@ -127,8 +129,8 @@ public record AggregateSpec(@JsonProperty("function") Function function,
             case COUNT -> type == null || integral(type) || floating(type) || BOOLEAN.equals(type)
                     || type instanceof io.trino.spi.type.VarcharType || type instanceof DecimalType
                     || DATE.equals(type) || type instanceof TimestampType || VARBINARY.equals(type);
-            case MIN -> integral(type) || floating(type) || type instanceof DecimalType;
-            case MAX -> integral(type) || type instanceof DecimalType;
+            case MIN -> integral(type) || floating(type) || type instanceof DecimalType || DATE.equals(type);
+            case MAX -> integral(type) || type instanceof DecimalType || DATE.equals(type);
             case SUM -> floating(type);
             case AVG -> integral(type) || floating(type);
         };

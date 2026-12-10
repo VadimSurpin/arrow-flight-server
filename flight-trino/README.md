@@ -35,11 +35,12 @@ the query connection with `SET SESSION flight.partial_aggregation_pushdown = tru
 | Operation | Execution with the main server |
 | --- | --- |
 | COUNT of supported physical scalar columns | Flight partial states, native Trino final |
-| Integer and decimal MIN/MAX, and floating MIN | Flight partial states, native Trino final |
+| Integer, decimal and DATE MIN/MAX, and floating MIN | Flight partial states, native Trino final |
 | Floating SUM and integer or floating AVG | Flight partial states, native Trino final |
 | Integer, Boolean and VARCHAR grouping keys | Supported with the preceding contracts |
 | Integer SUM, decimal SUM/AVG and floating MAX | Trino |
-| Computed projections, CASE/COALESCE and aggregate masks | Trino |
+| Supported DOUBLE expressions in SUM and Boolean masks on COUNT, SUM and AVG | Flight partial states, native Trino final |
+| Standalone computed projections and unsupported aggregate expressions | Trino |
 | CHAR/UUID/IP/interval and composite aggregate contracts | Trino |
 | Additional grouping key types | Trino |
 
@@ -54,6 +55,31 @@ Statistics use `arrowflight.table_statistics`, without planning execution ticket
 Filtered scans have unknown estimates and contradictory constraints have zero rows.
 Automatic hash partitioning falls back to a single scan retaining every native Flight
 endpoint. Explicit disjoint predicates and range bounds remain supported.
+
+The connector can push supported conjuncts independently and keeps the remaining
+expression in Trino. Expression pushdown includes physical column comparisons,
+constant LIKE patterns, fixed positive-start SUBSTRING, and YEAR on DATE. For
+join scans, it waits up to 250 ms for an early Trino dynamic filter and accepts
+complete integral domains with up to 64 ranges per column. Trino continues to
+evaluate the join. Set `flight.early_dynamic_filter` to `false` to skip this wait and
+plan the scan without the early filter.
+
+The worker can also attach complete discrete integral keys when it first opens
+the Flight stream. `flight.late_in_filter` is enabled by default and sends up to
+4,096 keys per column as an exact IN filter. `flight.late_bloom_filter` is opt-in
+and sends between 4,097 and 65,536 keys per column in a compatible Bloom
+directory. Both modes use the server-issued ticket and retain Trino's join
+checks. The worker leaves the ticket as issued for a range, an incomplete
+domain, a nullable key domain or a column outside the physical scan projection.
+
+### Shared scalar counts
+
+On the patched engine, `SET SESSION flight.scan_sharing = true` allows a
+`CROSS JOIN` between two scalar `COUNT(*)` queries over the same raw Flight
+table to scan once. Each count has its own mask and accepts every row where
+that branch's predicate is true. Supported conditions are integral comparisons,
+`IS NULL`, conjunctions and disjunctions. The rule skips distinct counts,
+computed predicates and joins with a join condition.
 
 ### Complete grouped aggregation
 

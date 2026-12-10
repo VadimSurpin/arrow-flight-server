@@ -61,6 +61,103 @@ class FlightSplitManagerTest {
     }
 
     /**
+     * Verifies an empty complete dynamic filter skips Flight planning.
+     *
+     * @throws Exception if split retrieval fails
+     */
+    @Test
+    void skipsPlanningForEmptyDynamicFilter() throws Exception {
+        FlightService service = mock(FlightService.class);
+        DynamicFilter filter = mock(DynamicFilter.class);
+        when(filter.isComplete()).thenReturn(true);
+        when(filter.getCurrentPredicate()).thenReturn(TupleDomain.none());
+        var splits = drain(new FlightSplitManager(service, "").getSplits(FlightTransactionHandle.INSTANCE,
+                null, TABLE, filter, Constraint.alwaysTrue()));
+        assertTrue(splits.isEmpty());
+        verify(service, never()).plan(anyString());
+    }
+
+    /**
+     * Verifies integral join keys are included in Flight planning.
+     *
+     * @throws Exception if split retrieval fails
+     */
+    @Test
+    void pushesKnownDynamicKeys() throws Exception {
+        FlightService service = mock(FlightService.class);
+        DynamicFilter filter = mock(DynamicFilter.class);
+        var id = TABLE.columns().orElseThrow().getFirst();
+        when(filter.isComplete()).thenReturn(true);
+        when(filter.getCurrentPredicate()).thenReturn(TupleDomain.withColumnDomains(java.util.Map.of(id,
+                io.trino.spi.predicate.Domain.multipleValues(BigintType.BIGINT, List.of(12L, 37L)))));
+        when(service.plan(anyString())).thenReturn(new QueryEndpoints(null, new Endpoint[0]));
+        drain(new FlightSplitManager(service, "").getSplits(FlightTransactionHandle.INSTANCE,
+                null, TABLE, filter, Constraint.alwaysTrue()));
+        verify(service).plan("select id from s.t where id in (12,37)");
+    }
+
+    /**
+     * Verifies an oversized dynamic domain is omitted from the Flight request.
+     *
+     * @throws Exception if split retrieval fails
+     */
+    @Test
+    void ignoresOversizedDynamicKeys() throws Exception {
+        FlightService service = mock(FlightService.class);
+        DynamicFilter filter = mock(DynamicFilter.class);
+        var id = TABLE.columns().orElseThrow().getFirst();
+        List<Object> keys = java.util.stream.LongStream.range(0, 65).mapToObj(key -> (Object) (key * 2)).toList();
+        when(filter.isComplete()).thenReturn(true);
+        when(filter.getCurrentPredicate()).thenReturn(TupleDomain.withColumnDomains(java.util.Map.of(id,
+                io.trino.spi.predicate.Domain.multipleValues(BigintType.BIGINT, keys))));
+        when(service.plan("select id from s.t")).thenReturn(new QueryEndpoints(null, new Endpoint[0]));
+        drain(new FlightSplitManager(service, "").getSplits(FlightTransactionHandle.INSTANCE,
+                null, TABLE, filter, Constraint.alwaysTrue()));
+        verify(service).plan("select id from s.t");
+    }
+
+    /**
+     * Verifies closing a source wakes its pending batch without planning the Flight scan.
+     *
+     * @throws Exception if batch retrieval fails
+     */
+    @Test
+    void cancelsWaitingForDynamicKeys() throws Exception {
+        FlightService service = mock(FlightService.class);
+        DynamicFilter filter = mock(DynamicFilter.class);
+        when(filter.isAwaitable()).thenReturn(true);
+        when(filter.isBlocked()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        try (var source = new FlightSplitManager(service, "").getSplits(FlightTransactionHandle.INSTANCE,
+                null, TABLE, filter, Constraint.alwaysTrue())) {
+            var pending = source.getNextBatch(100);
+            source.close();
+            assertTrue(source.isFinished());
+            assertTrue(pending.get(2, java.util.concurrent.TimeUnit.SECONDS).getSplits().isEmpty());
+        }
+        verify(service, never()).plan(anyString());
+    }
+
+    /**
+     * Verifies an uncompleted filter falls back to the original scan after the wait.
+     *
+     * @throws Exception if batch retrieval fails
+     */
+    @Test
+    void continuesAfterDynamicFilterTimeout() throws Exception {
+        FlightService service = mock(FlightService.class);
+        DynamicFilter filter = mock(DynamicFilter.class);
+        when(filter.isAwaitable()).thenReturn(true);
+        when(filter.isBlocked()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        when(service.plan("select id from s.t")).thenReturn(new QueryEndpoints(null, new Endpoint[0]));
+        try (var source = new FlightSplitManager(service, "").getSplits(FlightTransactionHandle.INSTANCE,
+                null, TABLE, filter, Constraint.alwaysTrue())) {
+            source.getNextBatch(100).get(2, java.util.concurrent.TimeUnit.SECONDS);
+            assertTrue(source.getNextBatch(100).get(2, java.util.concurrent.TimeUnit.SECONDS).isNoMoreSplits());
+        }
+        verify(service).plan("select id from s.t");
+    }
+
+    /**
      * Checks every partition endpoint gets its own split and retains the scan filter.
      * @throws Exception if split retrieval fails
      */

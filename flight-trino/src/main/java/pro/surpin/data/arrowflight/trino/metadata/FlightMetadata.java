@@ -6,6 +6,7 @@ import pro.surpin.data.arrowflight.trino.pushdown.FlightQueries;
 import pro.surpin.data.arrowflight.trino.read.FlightSplit;
 import pro.surpin.data.arrowflight.trino.type.ArrowTypes;
 import pro.surpin.data.arrowflight.trino.pushdown.FlightFilters;
+import pro.surpin.data.arrowflight.trino.pushdown.FlightExpressions;
 import pro.surpin.data.arrowflight.trino.pushdown.TypedExpressions;
 
 import io.trino.spi.connector.Assignment;
@@ -22,7 +23,10 @@ import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SchemaTablePrefix;
+import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
+import io.trino.spi.expression.Constant;
+import io.trino.spi.expression.StandardFunctions;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
@@ -120,6 +124,8 @@ public final class FlightMetadata implements ConnectorMetadata {
         }
         return find(tables(remoteSchema.get()).keySet(), tableName.getTableName())
                 .map(remoteTable -> FlightTableHandle.of(tableName, remoteSchema.get(), remoteTable))
+                .map(handle -> session != null && Boolean.TRUE.equals(session.getProperty("scan_sharing", Boolean.class))
+                        ? handle.withScanSharing() : handle)
                 .orElse(null);
     }
 
@@ -166,7 +172,7 @@ public final class FlightMetadata implements ConnectorMetadata {
         if (handle.constraint().isNone()) {
             return TableStatistics.builder().setRowCount(Estimate.of(0)).build();
         }
-        if (!handle.constraint().isAll()) {
+        if (!handle.constraint().isAll() || !handle.predicates().isEmpty()) {
             return TableStatistics.empty();
         }
         List<FlightColumnHandle> requested = handle.columns().orElseGet(() -> columns(handle)).stream()
@@ -281,11 +287,32 @@ public final class FlightMetadata implements ConnectorMetadata {
         }
         FlightFilters.Pushdown filters = FlightFilters.split(constraint.getSummary());
         TupleDomain<ColumnHandle> merged = handle.constraint().intersect(filters.pushed());
-        if (merged.equals(handle.constraint())) {
+        ConnectorExpression original = constraint.getExpression();
+        List<ConnectorExpression> conjuncts = original instanceof Call call
+                && call.getFunctionName().equals(StandardFunctions.AND_FUNCTION_NAME)
+                ? call.getArguments() : List.of(original);
+        Set<String> pushed = new LinkedHashSet<>(handle.predicates());
+        List<ConnectorExpression> residuals = new ArrayList<>();
+        for (ConnectorExpression conjunct : conjuncts) {
+            var sql = conjunct instanceof Constant ? Optional.<String>empty()
+                    : FlightExpressions.translate(conjunct, constraint.getAssignments(), columnQuote);
+            if (sql.isPresent() && BooleanType.BOOLEAN.equals(conjunct.getType())) {
+                pushed.add(sql.orElseThrow());
+            } else {
+                residuals.add(conjunct);
+            }
+        }
+        List<String> predicates = List.copyOf(pushed);
+        if (merged.equals(handle.constraint()) && predicates.equals(handle.predicates())) {
             return Optional.empty();
         }
-        return Optional.of(new ConstraintApplicationResult<>(handle.withConstraint(merged),
-                filters.remaining(), constraint.getExpression(), false));
+        ConnectorExpression residual = switch (residuals.size()) {
+            case 0 -> new Constant(true, BooleanType.BOOLEAN);
+            case 1 -> residuals.getFirst();
+            default -> new Call(BooleanType.BOOLEAN, StandardFunctions.AND_FUNCTION_NAME, residuals);
+        };
+        return Optional.of(new ConstraintApplicationResult<>(handle.withPredicates(merged, predicates),
+                filters.remaining(), residual, false));
     }
 
     @Override
@@ -468,12 +495,10 @@ public final class FlightMetadata implements ConnectorMetadata {
             }
             Optional<FlightColumnHandle> input = Optional.empty();
             if (!aggregate.getArguments().isEmpty()) {
-                if (!(aggregate.getArguments().getFirst() instanceof Variable variable)
-                        || !(assignments.get(variable.getName()) instanceof FlightColumnHandle column)
-                        || !variable.getType().equals(column.type())) {
+                input = aggregateInput(aggregate.getArguments().getFirst(), assignments);
+                if (input.isEmpty()) {
                     return Optional.empty();
                 }
-                input = Optional.of(column);
             }
             AggregateSpec.Function function;
             try {
@@ -484,13 +509,14 @@ public final class FlightMetadata implements ConnectorMetadata {
             Optional<Type> stateType = AggregateSpec.intermediateType(function, input);
             Optional<FlightColumnHandle> filter = Optional.empty();
             if (aggregate.getFilter().isPresent()) {
-                if (!(aggregate.getFilter().get() instanceof Variable variable)
-                        || !(assignments.get(variable.getName()) instanceof FlightColumnHandle column)
-                        || !BooleanType.BOOLEAN.equals(column.type()) || !column.type().equals(variable.getType())
-                        || function == AggregateSpec.Function.MIN || function == AggregateSpec.Function.MAX) {
+                if (function == AggregateSpec.Function.MIN || function == AggregateSpec.Function.MAX) {
                     return Optional.empty();
                 }
-                filter = Optional.of(column);
+                filter = aggregateInput(aggregate.getFilter().orElseThrow(), assignments)
+                        .filter(column -> BooleanType.BOOLEAN.equals(column.type()));
+                if (filter.isEmpty()) {
+                    return Optional.empty();
+                }
             }
             if (stateType.isEmpty() || !stateType.orElseThrow().equals(intermediateTypes.get(i))) {
                 return Optional.empty();
@@ -521,6 +547,32 @@ public final class FlightMetadata implements ConnectorMetadata {
         FlightAggregation aggregation = new FlightAggregation(groups, specifications);
         return Optional.of(new AggregationApplicationResult<>(handle.withAggregation(aggregation),
                 projections, outputs, Map.of(), false));
+    }
+
+    /**
+     * Resolves a physical input or a supported expression used only by the aggregate.
+     *
+     * @param argument typed aggregate input or filter
+     * @param assignments physical scan assignments
+     * @return input contract when the expression can be rendered
+     */
+    private Optional<FlightColumnHandle> aggregateInput(ConnectorExpression argument, Map<String, ColumnHandle> assignments) {
+        if (argument instanceof Variable variable) {
+            return assignments.get(variable.getName()) instanceof FlightColumnHandle column
+                    && column.expression() == null && column.type().equals(variable.getType())
+                    ? Optional.of(column) : Optional.empty();
+        }
+        if (io.trino.spi.type.DoubleType.DOUBLE.equals(argument.getType())) {
+            Set<String> variables = new LinkedHashSet<>();
+            collectVariables(argument, variables);
+            if (variables.stream().map(assignments::get).noneMatch(column -> column instanceof FlightColumnHandle physical
+                    && (io.trino.spi.type.DoubleType.DOUBLE.equals(physical.type())
+                    || io.trino.spi.type.RealType.REAL.equals(physical.type())))) {
+                return Optional.empty();
+            }
+        }
+        return FlightExpressions.translate(argument, assignments, columnQuote)
+                .map(sql -> new FlightColumnHandle("expression", "expression", argument.getType(), false, sql));
     }
 
     /**

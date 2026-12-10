@@ -18,6 +18,7 @@ import io.trino.sql.PlannerContext;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
+import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.iterative.rule.PushPartialAggregationIntoTableScan;
 import io.trino.sql.planner.plan.AggregationNode;
@@ -137,9 +138,9 @@ class TrinoPartialAggregationRuleTest {
             when(planner.getMetadata()).thenReturn(metadata);
             when(planner.getTypeManager()).thenReturn(types);
             when(context.getSession()).thenReturn(session);
+            when(context.getLookup()).thenReturn(Lookup.noLookup());
             when(context.getSymbolAllocator()).thenReturn(new SymbolAllocator());
             when(context.getIdAllocator()).thenReturn(new PlanNodeIdAllocator());
-            when(captures.get(any())).thenReturn(scan);
             when(scan.getTable()).thenReturn(original);
             Symbol input = new Symbol(type, "input");
             when(scan.getAssignments()).thenReturn(Map.of(input, mock(ColumnHandle.class)));
@@ -155,6 +156,7 @@ class TrinoPartialAggregationRuleTest {
                     name.equals("count") ? List.of() : List.of(input.toSymbolReference()),
                     false, Optional.empty(), Optional.empty(), Optional.empty());
             when(aggregation.getAggregations()).thenReturn(Map.of(output, count));
+            when(aggregation.getSource()).thenReturn(scan);
             when(aggregation.getStep()).thenReturn(step);
             when(aggregation.getId()).thenReturn(new PlanNodeId("count"));
             when(aggregation.getHashSymbol()).thenReturn(Optional.empty());

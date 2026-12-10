@@ -97,7 +97,15 @@ public final class FlightConnector implements Connector {
     @Override
     public List<PropertyMetadata<?>> getSessionProperties() {
         return List.of(PropertyMetadata.booleanProperty("partial_aggregation_pushdown",
-                "Push partial COUNT states into Flight on the patched Trino engine", false, false));
+                        "Push supported partial aggregate states into Flight", false, false),
+                PropertyMetadata.booleanProperty("early_dynamic_filter",
+                        "Apply join keys when planning Flight endpoints", true, false),
+                PropertyMetadata.booleanProperty("late_in_filter",
+                        "Send complete discrete join keys when opening a Flight scan", true, false),
+                PropertyMetadata.booleanProperty("late_bloom_filter",
+                        "Send larger complete join key sets as Flight Bloom directories", false, false),
+                PropertyMetadata.booleanProperty("scan_sharing",
+                        "Share a Flight scan between compatible scalar count branches", false, false));
     }
 
     @Override

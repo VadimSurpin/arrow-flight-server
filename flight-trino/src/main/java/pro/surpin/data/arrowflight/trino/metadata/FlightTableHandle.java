@@ -22,6 +22,8 @@ import java.util.Optional;
  * @param columns projected columns, or empty when every column is read
  * @param aggregation optional aggregate contracts
  * @param completeSplits planned endpoints returning final aggregate values
+ * @param predicates additional SQL predicates validated by the connector
+ * @param scanSharing whether the session permits sharing raw table scans
  */
 public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName schemaTableName,
                                 @JsonProperty("remoteSchema") String remoteSchema,
@@ -29,7 +31,9 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
                                 @JsonProperty("constraint") TupleDomain<ColumnHandle> constraint,
                                 @JsonProperty("columns") Optional<List<FlightColumnHandle>> columns,
                                 @JsonProperty("aggregation") Optional<FlightAggregation> aggregation,
-                                @JsonProperty("completeSplits") Optional<List<FlightSplit>> completeSplits)
+                                @JsonProperty("completeSplits") Optional<List<FlightSplit>> completeSplits,
+                                @JsonProperty("predicates") List<String> predicates,
+                                @JsonProperty("scanSharing") boolean scanSharing)
         implements ConnectorTableHandle {
     /**
      * Validates the components.
@@ -41,6 +45,8 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      * @param columns projected columns
      * @param aggregation optional aggregate contracts
      * @param completeSplits planned endpoints returning final aggregate values
+     * @param predicates additional SQL predicates
+     * @param scanSharing whether the session permits sharing raw table scans
      */
     @JsonCreator
     public FlightTableHandle {
@@ -51,6 +57,7 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
         columns = Objects.requireNonNull(columns, "columns").map(List::copyOf);
         aggregation = Objects.requireNonNull(aggregation, "aggregation");
         completeSplits = completeSplits == null ? Optional.empty() : completeSplits.map(List::copyOf);
+        predicates = predicates == null ? List.of() : List.copyOf(predicates);
         if (completeSplits.isPresent() && columns.isEmpty()) {
             throw new IllegalArgumentException("Complete aggregation requires final output columns");
         }
@@ -75,7 +82,26 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      */
     public static FlightTableHandle of(SchemaTableName schemaTableName, String remoteSchema, String remoteTable) {
         return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, TupleDomain.all(),
-                Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), List.of(), false);
+    }
+
+    /**
+     * Enables sharing for a newly resolved table.
+     *
+     * @return handle with scan sharing enabled
+     */
+    public FlightTableHandle withScanSharing() {
+        return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, constraint,
+                columns, aggregation, completeSplits, predicates, true);
+    }
+
+    /**
+     * Indicates whether the patched planner may combine this raw scan with another one.
+     *
+     * @return whether the session opted in and the connector has not rewritten the scan
+     */
+    public boolean supportsScanSharing() {
+        return scanSharing && constraint.isAll() && columns.isEmpty() && predicates.isEmpty() && !hasAggregation();
     }
 
     /**
@@ -85,7 +111,19 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      * @return new handle
      */
     public FlightTableHandle withConstraint(TupleDomain<ColumnHandle> newConstraint) {
-        return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, newConstraint, columns, aggregation, completeSplits);
+        return withPredicates(newConstraint, predicates);
+    }
+
+    /**
+     * Returns a copy with the complete pushed filter.
+     *
+     * @param domain pushed column domains
+     * @param expressions pushed SQL conjuncts
+     * @return new table handle
+     */
+    public FlightTableHandle withPredicates(TupleDomain<ColumnHandle> domain, List<String> expressions) {
+        return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, domain,
+                columns, aggregation, completeSplits, expressions, scanSharing);
     }
 
     /**
@@ -96,7 +134,7 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      */
     public FlightTableHandle withColumns(List<FlightColumnHandle> newColumns) {
         return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, constraint,
-                Optional.of(newColumns), aggregation, completeSplits);
+                Optional.of(newColumns), aggregation, completeSplits, predicates, scanSharing);
     }
 
     /**
@@ -107,7 +145,8 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      */
     public FlightTableHandle withAggregation(FlightAggregation partialAggregation) {
         return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, constraint,
-                Optional.of(partialAggregation.outputColumns()), Optional.of(partialAggregation), Optional.empty());
+                Optional.of(partialAggregation.outputColumns()), Optional.of(partialAggregation), Optional.empty(),
+                predicates, scanSharing);
     }
 
     /**
@@ -121,7 +160,7 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
     public FlightTableHandle withCompleteAggregation(FlightAggregation contracts, List<FlightColumnHandle> outputs,
                                                       List<FlightSplit> splits) {
         return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, constraint,
-                Optional.of(outputs), Optional.of(contracts), Optional.of(splits));
+                Optional.of(outputs), Optional.of(contracts), Optional.of(splits), predicates, scanSharing);
     }
 
     /**

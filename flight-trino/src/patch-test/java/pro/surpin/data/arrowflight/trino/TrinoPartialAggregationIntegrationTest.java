@@ -41,6 +41,7 @@ import static org.mockito.Mockito.spy;
 @Tag("integration")
 class TrinoPartialAggregationIntegrationTest {
     private static final List<String> QUERIES = Collections.synchronizedList(new ArrayList<>());
+    private static final java.util.concurrent.atomic.AtomicInteger SINGLE_FLIGHT_READS = new java.util.concurrent.atomic.AtomicInteger();
     private static final java.util.concurrent.atomic.AtomicInteger FAILURE_BATCHES = new java.util.concurrent.atomic.AtomicInteger();
     private static TestFlightServerHelper flight;
     private static DistributedQueryRunner trino;
@@ -263,6 +264,34 @@ class TrinoPartialAggregationIntegrationTest {
                 .setCatalogSessionProperty("logical_flight", "partial_aggregation_pushdown", Boolean.toString(enabled))
                 .setCatalogSessionProperty("randomized_flight", "partial_aggregation_pushdown", Boolean.toString(enabled))
                 .setSystemProperty("task_concurrency", Integer.toString(concurrency)).build();
+    }
+
+    /** Compares scalar counts and counts the actual openings on one Flight endpoint. */
+    @Test
+    void sharesTwoScalarCountScans() {
+        Session off = Session.builder(session(false, 4))
+                .setCatalogSessionProperty("single_flight", "scan_sharing", "false").build();
+        Session on = Session.builder(off).setCatalogSessionProperty("single_flight", "scan_sharing", "true").build();
+        String table = "single_flight.test_schema.grouped";
+        String sql = "SELECT a.small, b.large FROM (SELECT count(*) small FROM " + table + " WHERE id < 4) a "
+                + "CROSS JOIN (SELECT count(*) large FROM " + table + " WHERE id > 1) b";
+        SINGLE_FLIGHT_READS.set(0);
+        var expected = trino.execute(off, sql);
+        assertEquals(2, SINGLE_FLIGHT_READS.get());
+        SINGLE_FLIGHT_READS.set(0);
+        var actual = trino.execute(on, sql);
+        assertEquals(expected.getTypes(), actual.getTypes());
+        assertEquals(expected.getMaterializedRows(), actual.getMaterializedRows());
+        assertEquals(1, SINGLE_FLIGHT_READS.get(), () -> trino.execute(on, "EXPLAIN " + sql).getOnlyValue().toString());
+        for (String variant : List.of(sql.replace("id > 1", "v IS NULL"),
+                sql.replace("id > 1", "id > 100"),
+                sql.replace(" WHERE id > 1", ""))) {
+            assertEquals(trino.execute(off, variant).getMaterializedRows(), trino.execute(on, variant).getMaterializedRows());
+        }
+        String distinct = sql.replace("count(*) large", "count(DISTINCT id) large");
+        SINGLE_FLIGHT_READS.set(0);
+        trino.execute(on, distinct);
+        assertEquals(2, SINGLE_FLIGHT_READS.get());
     }
 
     /** Checks that Trino exposes bounds and null fractions from the Flight server. */
@@ -593,7 +622,7 @@ class TrinoPartialAggregationIntegrationTest {
                         + "avg(v) FILTER (WHERE v > 500) FROM grouped",
                 "SELECT count(v) FILTER (WHERE bool_v), sum(v) FILTER (WHERE bool_v), "
                         + "avg(v) FILTER (WHERE bool_v) FROM grouped",
-                "SELECT count(*) FILTER (WHERE v > 5) FROM grouped WHERE id < 0")) {
+                "SELECT count(DISTINCT v) FILTER (WHERE v > 5) FROM grouped WHERE id < 0")) {
             var expected = trino.execute(session(false, 4), sql);
             QUERIES.clear();
             var actual = trino.execute(session(true, 4), sql);
@@ -842,6 +871,82 @@ class TrinoPartialAggregationIntegrationTest {
         }
     }
 
+    /** Checks exact DATE extrema across file partitions, NULL values and no matching rows. */
+    @Test
+    void pushesDateExtrema() {
+        for (String filter : List.of("", " WHERE id IN (2, 5)", " WHERE id > 100")) {
+            String sql = "SELECT min(date_v), max(date_v) FROM grouped" + filter;
+            var expected = trino.execute(session(false, 4), sql);
+            QUERIES.clear();
+            var actual = trino.execute(session(true, 4), sql);
+            assertEquals(expected.getTypes(), actual.getTypes(), sql);
+            assertEquals(expected.getMaterializedRows(), actual.getMaterializedRows(), sql);
+            assertEquals(2, QUERIES.stream().filter(query -> query.contains("MIN(date_v)")
+                    && query.contains("MAX(date_v)")).count(), QUERIES.toString());
+        }
+    }
+
+    /** Compares arithmetic, conditional expressions and per-aggregate masks against native results. */
+    @Test
+    void pushesSupportedExpressionsAndMasks() {
+        for (String sql : List.of(
+                "SELECT sum(d * (1e0 - d)) FROM grouped",
+                "SELECT sum(CASE WHEN id = 0 THEN d WHEN id = 1 THEN d * d ELSE NULL END), "
+                        + "sum(coalesce(d, 1e0)) FROM grouped",
+                "SELECT k, count(*) FILTER (WHERE v > 9), count(v) FILTER (WHERE id < 1), "
+                        + "sum(d) FILTER (WHERE v > 999) FROM grouped GROUP BY k ORDER BY k NULLS FIRST")) {
+            var expected = trino.execute(session(false, 4), sql);
+            QUERIES.clear();
+            var actual = trino.execute(session(true, 4), sql);
+            assertEquals(expected.getTypes(), actual.getTypes(), sql);
+            assertEquals(expected.getMaterializedRows(), actual.getMaterializedRows(), sql);
+            String remote = QUERIES.toString();
+            assertTrue(remote.contains("__flight_sum_"), remote);
+            if (sql.contains("FILTER")) {
+                assertTrue(remote.contains("COUNT(CASE WHEN"), remote);
+            }
+        }
+        String lazy = "SELECT sum(CASE WHEN id < 0 THEN d / 0e0 ELSE d END) FROM grouped";
+        var expected = trino.execute(session(false, 4), lazy);
+        QUERIES.clear();
+        assertEquals(expected.getMaterializedRows(), trino.execute(session(true, 4), lazy).getMaterializedRows());
+        assertTrue(QUERIES.stream().noneMatch(sql -> sql.contains("__flight_sum_")), QUERIES.toString());
+    }
+
+    /** Checks that residual predicates continue to apply alongside Flight filters. */
+    @Test
+    void preservesResidualPredicates() {
+        Session nativeScan = Session.builder(session(false, 4))
+                .setSystemProperty("allow_pushdown_into_connectors", "false").build();
+        String base = "SELECT id FROM grouped WHERE ";
+        for (String condition : List.of(
+                "text_v LIKE 'a%' AND length(text_v) = 2",
+                "text_v LIKE 'a%' OR length(text_v) = 2",
+                "k < v AND length(text_v) > 0")) {
+            String sql = base + condition + " ORDER BY id";
+            var expected = trino.execute(nativeScan, sql).getMaterializedRows();
+            QUERIES.clear();
+            assertEquals(expected, trino.execute(session(true, 4), sql).getMaterializedRows(), sql);
+            assertTrue(QUERIES.stream().noneMatch(query -> query.toLowerCase(java.util.Locale.ROOT).contains("length(")),
+                    QUERIES.toString());
+        }
+    }
+
+    /** Compares a join with Trino dynamic filtering enabled and disabled. */
+    @Test
+    void preservesJoinWithEarlyDynamicFiltering() {
+        String sql = "SELECT probe.id, build.id FROM grouped probe JOIN "
+                + "(SELECT id, k FROM grouped WHERE id IN (0, 4)) build ON probe.k = build.k "
+                + "WHERE probe.id > 0 ORDER BY probe.id, build.id";
+        Session disabled = Session.builder(session(false, 4))
+                .setSystemProperty("enable_dynamic_filtering", "false").build();
+        Session enabled = Session.builder(session(false, 4))
+                .setSystemProperty("enable_dynamic_filtering", "true").build();
+        var baseline = trino.execute(disabled, sql);
+        assertEquals(3, baseline.getRowCount());
+        assertEquals(baseline.getMaterializedRows(), trino.execute(enabled, sql).getMaterializedRows());
+    }
+
     /** Checks server-dependent extrema fall back and preserve exact decimal and NaN results. */
     @Test
     void fallsBackForFloatingMaxAndDecimalExtrema() {
@@ -951,6 +1056,8 @@ class TrinoPartialAggregationIntegrationTest {
         assertThrows(org.apache.arrow.flight.FlightRuntimeException.class, () -> auditAggregate(
                 "SELECT FLIGHT_EXACT_SUM(wide) AS total FROM test_schema.exact WHERE id < 3"));
 
+        assertThrows(org.apache.arrow.flight.FlightRuntimeException.class, () -> auditAggregate(
+                "SELECT MIN(-(mixed_d)) AS negated FROM test_schema.grouped"));
         var floating = auditAggregate("SELECT MAX(mixed_r) AS max_r, MAX(mixed_d) AS max_d, "
                 + "MAX(special_d) AS max_special, MAX(zero_d) AS max_zero "
                 + "FROM test_schema.grouped WHERE id IN (0, 1, 3)");
@@ -1054,6 +1161,12 @@ class TrinoPartialAggregationIntegrationTest {
                 }
                 return invocation.callRealMethod();
             }).when(service).plan(anyString());
+            if (catalogName.equals("single_flight")) {
+                doAnswer(invocation -> {
+                    SINGLE_FLIGHT_READS.incrementAndGet();
+                    return invocation.callRealMethod();
+                }).when(service).read(org.mockito.ArgumentMatchers.any());
+            }
             if (catalogName.equals("failing_flight")) {
                 doAnswer(invocation -> {
                     var delegate = (pro.surpin.data.arrowflight.trino.client.FlightService.BatchReader) invocation.callRealMethod();
