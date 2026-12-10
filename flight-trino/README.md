@@ -5,8 +5,9 @@ The connector uses the Flight server, client core, root build, Docker and CI fro
 the pinned engine patch and runtime Dockerfile live in [trino-fork](../trino-fork/README.md).
 Build and test with Java 21, Maven, Git and Python 3; use Linux/WSL for integration tests.
 
-For an example that follows `AVG` through the connector, Flight, and Trino's final
-aggregation, see [Trino and Flight partial aggregation](../docs/architecture/trino-flight-partial-aggregation.md).
+The [query flow diagram](../docs/architecture/trino-flight-partial-aggregation.excalidraw)
+follows `AVG` from Trino through Flight and back to the final aggregation.
+For catalog setup and a first query, see the [Trino integration guide](../docs/integrations/trino.md).
 
 ## Build and verify
 
@@ -102,7 +103,7 @@ the embedded-server integration profile aligns gRPC with the main server.
 ```sh
 python3 -m pip install -r flight-trino/requirements.txt
 bash flight-trino/scripts/build.sh query --execute 'SELECT count(*) FROM flight.test_schema.test_table'
-bash flight-trino/scripts/build.sh query --partial-aggregation --execute 'SELECT sum(id) FROM flight.test_schema.test_table'
+bash flight-trino/scripts/build.sh query --partial-aggregation --execute 'SELECT count(*) FROM flight.test_schema.test_table'
 ```
 
 The Python client uses `TRINO_HOST`, `TRINO_PORT` and `TRINO_USER`. It enables the

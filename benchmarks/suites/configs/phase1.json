@@ -1,5 +1,5 @@
 {
- "_comment": "Default plus one-factor-at-a-time changes (docs/roadmap/optimizer-classifier-data-plan.md, section 2). Spark settings; flight settings apply to flight mode only, direct to direct mode.",
+ "_comment": "Default plus one-factor-at-a-time changes. Spark settings; flight settings apply to flight mode only, direct to direct mode.",
  "default": {
   "direct": {},
   "flight": {}

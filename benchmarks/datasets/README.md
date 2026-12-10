@@ -1,6 +1,6 @@
 # Learning-set datasets
 
-Generators for the datasets in `docs/roadmap/optimizer-classifier-data-plan.md`. Everything is Parquet, zstd, written to a local directory or `s3://` (MinIO credentials from `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, `MINIO_ENDPOINT`).
+Generators for the optimizer benchmark datasets. Everything is Parquet, zstd, written to a local directory or `s3://` (MinIO credentials from `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, `MINIO_ENDPOINT`).
 
 ```
 python benchmarks/datasets/gen.py --suite tpcds --sf 100 --layout sorted --out s3://learn

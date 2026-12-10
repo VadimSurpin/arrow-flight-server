@@ -32,14 +32,16 @@ Thank you for your interest in contributing! This guide covers everything you ne
 ./mvnw package -DskipTests
 
 # Start a single-node server against test data
-java -jar flight-server/target/arrow-flight-server-*-shaded.jar \
+FLIGHT_ALLOW_INSECURE=true java --add-opens=java.base/java.nio=ALL-UNNAMED \
+    --add-opens=java.base/sun.nio.ch=ALL-UNNAMED \
+    -jar flight-server/target/arrow-flight-server-*-shaded.jar \
     --data-dir flight-server/src/test/resources/test_db \
     --localhost 127.0.0.1 \
     --port 32010 \
     --hosts 127.0.0.1
 ```
 
-See [docs/user_guides/build-test-and-scripts.md](docs/user_guides/build-test-and-scripts.md) for the full guide.
+Follow the [user guide](docs/user_guides/querying-parquet.md) to query the bundled table.
 
 ---
 

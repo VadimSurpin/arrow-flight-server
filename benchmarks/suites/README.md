@@ -1,6 +1,6 @@
 # Benchmark suites
 
-One framework for TPC-H, TPC-DS, ClickBench, NYC taxi and the synthetic family: the same bootstrap tool, the same query layout, the same harness and the same result format. Written for the learning set in `docs/roadmap/optimizer-classifier-data-plan.md`.
+One framework for TPC-H, TPC-DS, ClickBench, NYC taxi and the synthetic family: the same bootstrap tool, the same query layout, the same harness and the same result format.
 
 ```
 benchmarks/suites/

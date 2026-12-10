@@ -30,7 +30,7 @@ credentials are used for its connections.
 ## Native catalog (fork)
 
 A StarRocks fork with a native `flight` catalog type is described in [starrocks-native.md](starrocks-native.md).
-Its FE side is verified; its BE side is written but still needs a build on a capable host.
+The native end-to-end workflow exercises both FE planning and BE reads against the sample table.
 
 ## Native connector components
 

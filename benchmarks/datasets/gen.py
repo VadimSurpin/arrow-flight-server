@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Parquet datasets for the optimizer-classifier learning set (docs/roadmap/optimizer-classifier-data-plan.md).
+"""Generate Parquet datasets for the optimizer-classifier learning set.
 
   gen.py --suite tpch|tpcds|ssb|synthetic --sf N --layout asis|sorted|shuffled --out DIR_OR_s3://bucket/prefix
 
