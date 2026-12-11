@@ -1,6 +1,10 @@
 name: Load Test
 
 on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 2 * * 1'
   workflow_dispatch:
     inputs:
       scale_factor:
@@ -24,6 +28,13 @@ on:
         default: "0"
         required: false
 
+permissions:
+  contents: read
+
+concurrency:
+  group: load-test-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'main' }}
+  cancel-in-progress: true
+
 env:
   # Use the default Ubuntu CDN — Yandex mirror is not reachable from GitHub runners.
   UBUNTU_MIRROR: http://archive.ubuntu.com/ubuntu
@@ -32,7 +43,11 @@ env:
   FLIGHT_SERVERS: flight-server-1:32010,flight-server-2:32010,flight-server-3:32010
   FLIGHT_SERVER_DATA_DIRS: /server-data/server-node-1,/server-data/server-node-2,/server-data/server-node-3
   HDFS_BLOCK_SIZE_BYTES: "134217728"
-  BENCHMARK_SCALE_FACTOR: ${{ inputs.scale_factor || '0.1' }}
+  BENCHMARK_SCALE_FACTOR: ${{ inputs.scale_factor || '0.01' }}
+  COMPARE_QUERIES: ${{ inputs.queries || 'q1,q6,q14' }}
+  COMPARE_REPETITIONS: ${{ inputs.repetitions || '2' }}
+  FLIGHT_BATCH_SIZE: ${{ inputs.flight_batch_size || '65536' }}
+  COMPARE_EXPLAIN: ${{ inputs.explain || '0' }}
   BENCHMARK_SCHEMA: tpch
   HDFS_DATA_DIR: hdfs://hdfs-namenode:8020/bench
 
@@ -52,32 +67,28 @@ jobs:
           grep numServers flight-server/src/main/resources/arrowflight.properties
 
       - name: Set up Docker Buildx with GHA cache support
-        run: |
-          docker buildx create \
-            --use \
-            --name ci-builder \
-            --driver docker-container
+        uses: docker/setup-buildx-action@v3
 
       - name: Build main image
-        run: |
-          docker buildx build \
-            --cache-from type=gha,scope=arrowflight-main \
-            --cache-to   type=gha,scope=arrowflight-main,mode=max \
-            --build-arg  UBUNTU_MIRROR="${UBUNTU_MIRROR}" \
-            --tag        arrowflight-test:latest \
-            --load \
-            -f docker/Dockerfile \
-            .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          tags: arrowflight-test:latest
+          load: true
+          build-args: UBUNTU_MIRROR=${{ env.UBUNTU_MIRROR }}
+          cache-from: type=gha,scope=arrowflight-main
+          cache-to: type=gha,scope=arrowflight-main,mode=max
 
       - name: Build DuckDB generator image
-        run: |
-          docker buildx build \
-            --cache-from type=gha,scope=arrowflight-generator \
-            --cache-to   type=gha,scope=arrowflight-generator,mode=max \
-            --tag        arrowflight-duckdb-benchmark-generator:latest \
-            --load \
-            -f benchmarks/benchbase-spark/duckdb-generator.Dockerfile \
-            benchmarks/benchbase-spark
+        uses: docker/build-push-action@v6
+        with:
+          context: benchmarks/benchbase-spark
+          file: benchmarks/benchbase-spark/duckdb-generator.Dockerfile
+          tags: arrowflight-duckdb-benchmark-generator:latest
+          load: true
+          cache-from: type=gha,scope=arrowflight-generator
+          cache-to: type=gha,scope=arrowflight-generator,mode=max
 
       - name: Start cluster (NameNode + Spark master + 3 Flight/DataNode nodes)
         run: |
@@ -87,7 +98,7 @@ jobs:
             up -d hdfs-namenode spark-master \
                    server-node-1 server-node-2 server-node-3
 
-      - name: Generate TPC-H data (SF=${{ inputs.scale_factor || '0.1' }})
+      - name: Generate TPC-H data (SF=${{ env.BENCHMARK_SCALE_FACTOR }})
         run: |
           docker compose -f docker-compose.yml -f docker-compose.ci.yml \
             --profile benchbase \
@@ -175,15 +186,13 @@ jobs:
 
       - name: Run Arrow Flight vs Direct HDFS comparison
         run: |
+          set -o pipefail
           mkdir -p benchmarks/ci/results
           docker compose -f docker-compose.yml -f docker-compose.ci.yml \
             --profile ci \
             run --rm \
-            -e FLIGHT_BATCH_SIZE="${{ inputs.flight_batch_size || '65536' }}" \
-            -e COMPARE_EXPLAIN="${{ inputs.explain || '0' }}" \
-            -e COMPARE_QUERIES="${{ inputs.queries || 'q1,q6,q14' }}" \
-            -e COMPARE_REPETITIONS="${{ inputs.repetitions || '3' }}" \
-            -e BENCHMARK_SCALE_FACTOR="${{ inputs.scale_factor || '0.1' }}" \
+            -e FLIGHT_BATCH_SIZE -e COMPARE_EXPLAIN -e COMPARE_QUERIES \
+            -e COMPARE_REPETITIONS -e BENCHMARK_SCALE_FACTOR \
             ci-compare \
             | tee benchmarks/ci/results/compare-output.log
 
@@ -202,12 +211,24 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: load-test-results-sf${{ inputs.scale_factor || '0.1' }}
+          name: load-test-results-sf${{ env.BENCHMARK_SCALE_FACTOR }}
           path: benchmarks/ci/results/
-          if-no-files-found: warn
+          if-no-files-found: error
+          overwrite: true
 
       - name: Dump container logs on failure
         if: failure()
         run: |
           docker compose -f docker-compose.yml -f docker-compose.ci.yml \
             logs --tail=300 2>&1 | tail -500
+
+  publish-pages:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'workflow_dispatch'
+    needs: load-test
+    uses: ./.github/workflows/benchmark-pages.yml
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    with:
+      results-artifact: load-test-results-sf0.01

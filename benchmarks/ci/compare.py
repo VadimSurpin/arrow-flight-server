@@ -540,6 +540,8 @@ def main():
 
     query_names = parse_queries(args.queries)
     reps = args.repetitions
+    if not query_names or reps < 1:
+        parser.error("Select at least one query and use at least one repetition")
 
     spark = (
         SparkSession.builder
@@ -601,12 +603,14 @@ def main():
         ok = True
         for rep in range(1, reps + 1):
             try:
-                t, c = run_query(spark, flight_sql)
-                print(f"  [flight rep {rep}/{reps}] {t * 1000:.0f} ms  rows={c}")
+                t, flight_count = run_query(spark, flight_sql)
+                print(f"  [flight rep {rep}/{reps}] {t * 1000:.0f} ms  rows={flight_count}")
                 flight_times.append(t)
 
-                t, c = run_query(spark, direct_sql)
-                print(f"  [direct rep {rep}/{reps}] {t * 1000:.0f} ms  rows={c}")
+                t, direct_count = run_query(spark, direct_sql)
+                print(f"  [direct rep {rep}/{reps}] {t * 1000:.0f} ms  rows={direct_count}")
+                if flight_count != direct_count:
+                    raise ValueError(f"Flight returned {flight_count} rows, direct HDFS returned {direct_count}")
                 direct_times.append(t)
             except Exception as e:
                 print(f"  rep {rep} FAILED: {e}")
@@ -645,7 +649,8 @@ def main():
     print(f"\nResults written to {out_path}")
 
     spark.stop()
+    return int(bool(failed))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -1,39 +1,54 @@
 name: Benchmark Pages
 
 on:
-  push:
-    branches:
-      - main
-      - feature/bench-mark
-    paths:
-      - pages/**
-      - .github/workflows/benchmark-pages.yml
-
-  workflow_dispatch:
-
-permissions:
-  contents: write
-
-concurrency:
-  group: benchmark-pages
-  cancel-in-progress: true
+  workflow_call:
+    inputs:
+      results-artifact:
+        description: Benchmark results artifact from the calling run
+        type: string
+        required: true
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout benchmark revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
 
-      - name: Verify Pages bundle
-        run: |
-          test -f pages/index.html
-          test -f pages/benchmarks.json
-
-      - name: Publish benchmark site
-        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4
+      - name: Download benchmark results
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./pages
-          keep_files: true
+          name: ${{ inputs.results-artifact }}
+          path: benchmark-results
+
+      - name: Build dashboard bundle
+        shell: bash
+        run: |
+          mkdir site
+          # Keep coverage reports and PR previews from the legacy publishing branch.
+          legacy_ref=$(git ls-remote origin refs/heads/gh-pages)
+          if [[ -n "$legacy_ref" ]]; then
+            git fetch --depth=1 origin refs/heads/gh-pages
+            git archive FETCH_HEAD | tar -xf - -C site
+          fi
+          cp -a pages/. site/
+          python3 benchmarks/ci/pages_report.py benchmark-results/compare-results.json site
+
+      - name: Upload Pages bundle
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: site
+
+      - name: Deploy dashboard
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
