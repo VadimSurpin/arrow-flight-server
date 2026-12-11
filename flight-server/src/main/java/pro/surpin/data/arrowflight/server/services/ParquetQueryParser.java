@@ -100,6 +100,7 @@ public class ParquetQueryParser {
     public final boolean isJoin;
     public final List<JoinTable> joinTables;
     public final String duckDbSql;
+    public final LocalTopN localTopN;
 
     /**
      * @param schema table schema name
@@ -109,11 +110,12 @@ public class ParquetQueryParser {
      * @param hasAggregation whether query uses aggregation
      * @param groupByColumnNames GROUP BY column names
      * @param selectExprs parsed select expressions
+     * @param localTopN endpoint-local Top-N, or null for an ordinary scan
      */
     private ParquetQueryParser(String schema, String table, List<String> columns, String filter,
-            boolean hasAggregation, List<String> groupByColumnNames, List<SelectExpr> selectExprs) {
+            boolean hasAggregation, List<String> groupByColumnNames, List<SelectExpr> selectExprs, LocalTopN localTopN) {
         this(schema, table, columns, filter, hasAggregation, groupByColumnNames, selectExprs,
-                false, Collections.emptyList(), null);
+                false, Collections.emptyList(), null, localTopN);
     }
 
     /**
@@ -127,10 +129,11 @@ public class ParquetQueryParser {
      * @param isJoin whether query involves JOINs
      * @param joinTables list of joined tables
      * @param duckDbSql rewritten SQL for DuckDB execution
+     * @param localTopN endpoint-local Top-N, or null for an ordinary scan
      */
     private ParquetQueryParser(String schema, String table, List<String> columns, String filter,
             boolean hasAggregation, List<String> groupByColumnNames, List<SelectExpr> selectExprs,
-            boolean isJoin, List<JoinTable> joinTables, String duckDbSql) {
+            boolean isJoin, List<JoinTable> joinTables, String duckDbSql, LocalTopN localTopN) {
         this.schema = schema;
         this.table = table;
         this.columns = List.copyOf(columns);
@@ -141,6 +144,7 @@ public class ParquetQueryParser {
         this.isJoin = isJoin;
         this.joinTables = List.copyOf(joinTables);
         this.duckDbSql = duckDbSql;
+        this.localTopN = localTopN;
     }
 
     /**
@@ -177,11 +181,14 @@ public class ParquetQueryParser {
         DSLContext ctx = DSL.using(SQLDialect.DEFAULT, settings);
 
         try {
-            Query parsedQuery = ctx.parser().parseQuery(query);
+            String trimmed = query.stripLeading();
+            boolean localTopN = trimmed.startsWith(LocalTopN.HINT);
+            String sql = localTopN ? trimmed.substring(LocalTopN.HINT.length()) : query;
+            Query parsedQuery = ctx.parser().parseQuery(sql);
 
             if (parsedQuery instanceof Select<?> select) {
                 LOGGER.debug("Parsing SQL query: {}", query);
-                ParquetQueryParser parser = parseSelect(select, query);
+                ParquetQueryParser parser = parseSelect(select, sql, localTopN ? LocalTopN.parse(select, ctx) : null);
                 if (query.length() <= MAX_CACHED_QUERY_CHARS) {
                     synchronized (PARSE_CACHE) {
                         PARSE_CACHE.put(query, parser);
@@ -289,9 +296,10 @@ public class ParquetQueryParser {
     /**
      * @param select jOOQ Select query object
      * @param originalSql original SQL string for fallback parsing
+     * @param localTopN endpoint-local Top-N, or null for an ordinary query
      * @return parsed query representation
      */
-    private static ParquetQueryParser parseSelect(Select<?> select, String originalSql) {
+    private static ParquetQueryParser parseSelect(Select<?> select, String originalSql, LocalTopN localTopN) {
         List<? extends Table<?>> fromTables = select.$from();
 
         DSLContext noQuoteCtx = DSL.using(SQLDialect.DEFAULT,
@@ -306,9 +314,12 @@ public class ParquetQueryParser {
         boolean isJoin = hasJoinKeywords(select);
 
         if (isJoin) {
+            if (localTopN != null) {
+                throw new IllegalArgumentException("Flight local Top-N requires a single-table scan");
+            }
             return parseJoinSelect(select, noQuoteCtx, originalSql);
         }
-        return parseSingleTableSelect(select, fromTables, noQuoteCtx);
+        return parseSingleTableSelect(select, fromTables, noQuoteCtx, localTopN);
     }
 
     /**
@@ -404,18 +415,19 @@ public class ParquetQueryParser {
 
         JoinTable primary = joinTables.get(0);
         return new ParquetQueryParser(primary.schema, primary.table, columns, filter,
-                false, Collections.emptyList(), exprs, true, joinTables, duckDbSql);
+                false, Collections.emptyList(), exprs, true, joinTables, duckDbSql, null);
     }
 
     /**
      * @param select jOOQ Select query object
      * @param fromTables list of FROM tables from the query
      * @param noQuoteCtx DSL context with quoted names disabled
+     * @param localTopN endpoint-local Top-N, or null for an ordinary scan
      * @return parsed query representation for a single-table query
      */
     @SuppressWarnings("java:S3776")
     private static ParquetQueryParser parseSingleTableSelect(Select<?> select,
-            List<? extends Table<?>> fromTables, DSLContext noQuoteCtx) {
+            List<? extends Table<?>> fromTables, DSLContext noQuoteCtx, LocalTopN localTopN) {
 
         if (fromTables.size() != 1) {
             throw new IllegalArgumentException("Can only select from ONE table, but got query: " + select.getSQL());
@@ -478,7 +490,10 @@ public class ParquetQueryParser {
         Condition where = select.$where();
         String filter = quotedCtx.renderInlined(where);
 
-        return new ParquetQueryParser(schema, table, columns, filter, hasAgg, gbCols, exprs);
+        if (hasAgg && localTopN != null) {
+            throw new IllegalArgumentException("Flight local Top-N requires a scan without aggregation");
+        }
+        return new ParquetQueryParser(schema, table, columns, filter, hasAgg, gbCols, exprs, localTopN);
     }
 
     /**

@@ -899,6 +899,33 @@ class DuckDbAdapterTest {
 
     // ── buildSelectSql ────────────────────────────────────────────────────
 
+    /** Checks the generated DuckDB plan uses Top-N after filtering with explicit sort semantics. */
+    @Test
+    void buildsLocalTopNSql() throws Exception {
+        String query = "/*+ flight_local_topn */ SELECT id FROM test_schema.orders WHERE id > 0"
+                + " ORDER BY total DESC NULLS FIRST, id ASC NULLS LAST LIMIT 2";
+        String from = "(VALUES (0, NULL), (1, 50.00), (2, NULL), (3, 50.00), (4, 25.00)) AS t(id, total)";
+        String sql = DuckDbAdapter.buildSelectSql(ParquetQueryParser.parse(query), from);
+        assertTrue(sql.endsWith(" ORDER BY \"total\" DESC NULLS FIRST, \"id\" ASC NULLS LAST LIMIT 2"), sql);
+        try (var connection = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+                var statement = connection.createStatement()) {
+            try (var plan = statement.executeQuery("EXPLAIN " + sql)) {
+                assertTrue(plan.next());
+                assertTrue(plan.getString(2).contains("TOP_N"), plan.getString(2));
+            }
+            try (var rows = statement.executeQuery(sql)) {
+                assertTrue(rows.next());
+                assertEquals(2, rows.getInt(1));
+                assertTrue(rows.next());
+                assertEquals(1, rows.getInt(1));
+                assertFalse(rows.next());
+            }
+        }
+        String ordinaryQuery = query.replace("flight_local_topn", "unrecognized_hint");
+        assertFalse(DuckDbAdapter.buildSelectSql(ParquetQueryParser.parse(ordinaryQuery), from).contains(" LIMIT "));
+        assertThrows(RuntimeException.class, () -> ParquetQueryParser.parse(query + " OFFSET 1"));
+    }
+
     @Test
     void buildSelectSqlSelectStar() {
         ParquetQueryParser pq = ParquetQueryParser.parse(

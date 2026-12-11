@@ -27,6 +27,7 @@ final class FlightPageSource implements ConnectorPageSource {
     private final boolean complete;
 
     private boolean finished;
+    private long remainingRows;
     private long completedBytes;
     private long completedPositions;
     private long readTimeNanos;
@@ -50,7 +51,7 @@ final class FlightPageSource implements ConnectorPageSource {
      * @param aggregates partial aggregate contracts
      */
     FlightPageSource(FlightService.BatchReader reader, List<FlightColumnHandle> columns, List<AggregateSpec> aggregates) {
-        this(reader, columns, aggregates, false);
+        this(reader, columns, aggregates, false, Long.MAX_VALUE);
     }
 
     /**
@@ -60,11 +61,13 @@ final class FlightPageSource implements ConnectorPageSource {
      * @param columns output columns
      * @param aggregates aggregate contracts
      * @param complete whether this endpoint owns whole groups and returns inputs to final scalar values
+     * @param rowLimit maximum number of rows to return from this endpoint
      */
     FlightPageSource(FlightService.BatchReader reader, List<FlightColumnHandle> columns, List<AggregateSpec> aggregates,
-                     boolean complete) {
+                     boolean complete, long rowLimit) {
         this.reader = reader;
         this.complete = complete;
+        this.remainingRows = rowLimit;
         this.columns = List.copyOf(columns);
         this.aggregates = List.copyOf(aggregates);
     }
@@ -96,7 +99,7 @@ final class FlightPageSource implements ConnectorPageSource {
         }
         long start = System.nanoTime();
         try {
-            if (!reader.next()) {
+            if (remainingRows == 0 || !reader.next()) {
                 close();
                 return null;
             }
@@ -108,7 +111,7 @@ final class FlightPageSource implements ConnectorPageSource {
             }
             memoryUsage = root.getFieldVectors().stream()
                     .mapToLong(FlightPageSource::retainedBytes).sum();
-            int rows = root.getRowCount();
+            int rows = (int) Math.min(root.getRowCount(), remainingRows);
             Block[] blocks = new Block[columns.size()];
             for (int i = 0; i < blocks.length; i++) {
                 FlightColumnHandle column = columns.get(i);
@@ -122,11 +125,16 @@ final class FlightPageSource implements ConnectorPageSource {
                 }
                 blocks[i] = ArrowToTrinoBlockConverter.toBlock(column.type(), vector, rows);
             }
-            completedPositions += rows;
+            completedPositions += root.getRowCount();
+            remainingRows -= rows;
             for (FieldVector vector : root.getFieldVectors()) {
                 completedBytes += vector.getBufferSize();
             }
-            return new Page(rows, blocks);
+            Page page = new Page(rows, blocks);
+            if (remainingRows == 0) {
+                close();
+            }
+            return page;
         } catch (IOException e) {
             closeAfterFailure(e);
             throw new UncheckedIOException(e);

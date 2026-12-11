@@ -104,6 +104,8 @@ public final class FlightConnector implements Connector {
                         "Send complete discrete join keys when opening a Flight scan", true, false),
                 PropertyMetadata.booleanProperty("late_bloom_filter",
                         "Send larger complete join key sets as Flight Bloom directories", false, false),
+                PropertyMetadata.booleanProperty("topn_pushdown",
+                        "Evaluate supported partial Top-N in Flight", true, false),
                 PropertyMetadata.booleanProperty("scan_sharing",
                         "Share a Flight scan between compatible scalar count branches", false, false));
     }

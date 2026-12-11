@@ -69,7 +69,7 @@ public final class FlightSplitManager implements ConnectorSplitManager {
         if (handle.completeSplits().isPresent()) {
             return new FixedSplitSource(handle.completeSplits().orElseThrow());
         }
-        if (handle.hasAggregation() || handle.constraint().isNone()
+        if (handle.hasAggregation() || handle.hasRowLimit() || handle.constraint().isNone()
                 || session != null && Boolean.FALSE.equals(session.getProperty("early_dynamic_filter", Boolean.class))) {
             return plan(handle);
         }
@@ -114,7 +114,8 @@ public final class FlightSplitManager implements ConnectorSplitManager {
      * @return the planned splits
      */
     private ConnectorSplitSource plan(FlightTableHandle handle) {
-        if (handle.constraint().isNone()) {
+        if (handle.constraint().isNone() || handle.scanLimit().filter(limit -> limit == 0).isPresent()
+                || handle.topN().filter(topN -> topN.limit() == 0).isPresent()) {
             return emptyInput(handle);
         }
         List<String> queries = List.of(FlightQueries.select(handle, columnQuote));

@@ -10,6 +10,7 @@ import pro.surpin.data.arrowflight.client.query.TableScan;
 
 import java.util.List;
 import java.util.ArrayList;
+import java.util.StringJoiner;
 
 /** Builds the Flight server query for a Trino table scan. */
 public final class FlightQueries {
@@ -118,6 +119,21 @@ public final class FlightQueries {
             return "SELECT " + projection + " FROM " + source + (where == null ? "" : " WHERE " + where);
         }
         scan.probe(where, columns, null, null, new Field[0]);
-        return scan.getQueryStatement().trim();
+        String sql = scan.getQueryStatement().trim();
+        if (table.topN().isEmpty()) {
+            return sql;
+        }
+        var topN = table.topN().orElseThrow();
+        var ordering = new StringJoiner(", ", " ORDER BY ", "");
+        for (var key : topN.keys()) {
+            String order = switch (key.order()) {
+                case ASC_NULLS_FIRST -> " ASC NULLS FIRST";
+                case ASC_NULLS_LAST -> " ASC NULLS LAST";
+                case DESC_NULLS_FIRST -> " DESC NULLS FIRST";
+                case DESC_NULLS_LAST -> " DESC NULLS LAST";
+            };
+            ordering.add(renderer.quoteIdentifier(key.column()) + order);
+        }
+        return "/*+ flight_local_topn */ " + sql + ordering + " LIMIT " + topN.limit();
     }
 }

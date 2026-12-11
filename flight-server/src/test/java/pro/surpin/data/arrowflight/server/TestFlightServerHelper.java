@@ -85,7 +85,7 @@ public class TestFlightServerHelper implements AutoCloseable {
         location = Location.forGrpcInsecure("localhost", flightPort);
         clusterService = new ClusterService(hazelcastAdapter, appConfig,
                 location.getUri().toString());
-        queryPlanner = new QueryPlanner(parquetAdapter, clusterService);
+        queryPlanner = new QueryPlanner(parquetAdapter, clusterService, b.maxEndpointsPerServer);
 
         executionService = new ExecutionService(parquetAdapter, duckDbAdapter,
                 metadataService, appConfig,
@@ -145,11 +145,23 @@ public class TestFlightServerHelper implements AutoCloseable {
         private String dataDir;
         private int hazelcastPort;
         private int flightPort;
+        private int maxEndpointsPerServer = 1;
 
         public Builder allocator(BufferAllocator a) { this.allocator = a; return this; }
         public Builder dataDir(String d) { this.dataDir = d; return this; }
         public Builder hazelcastPort(int p) { this.hazelcastPort = p; return this; }
         public Builder flightPort(int p) { this.flightPort = p; return this; }
+
+        /**
+         * Allows tests to create multiple endpoint tickets on a single Flight server.
+         *
+         * @param count maximum endpoint count on the server
+         * @return this builder
+         */
+        public Builder maxEndpointsPerServer(int count) {
+            this.maxEndpointsPerServer = count;
+            return this;
+        }
 
         public TestFlightServerHelper start() throws Exception {
             return new TestFlightServerHelper(this);

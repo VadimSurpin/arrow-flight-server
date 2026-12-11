@@ -20,9 +20,12 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
+import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SchemaTablePrefix;
+import io.trino.spi.connector.SortItem;
+import io.trino.spi.connector.TopNApplicationResult;
 import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Constant;
@@ -34,6 +37,7 @@ import io.trino.spi.TrinoException;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.BooleanType;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.SmallintType;
 import io.trino.spi.type.TinyintType;
@@ -279,10 +283,52 @@ public final class FlightMetadata implements ConnectorMetadata {
     }
 
     @Override
+    public Optional<LimitApplicationResult<ConnectorTableHandle>> applyLimit(
+            ConnectorSession session, ConnectorTableHandle table, long limit) {
+        FlightTableHandle handle = (FlightTableHandle) table;
+        if (handle.hasAggregation() || handle.topN().isPresent()
+                || handle.scanLimit().filter(existing -> existing <= limit).isPresent()) {
+            return Optional.empty();
+        }
+        return Optional.of(new LimitApplicationResult<>(handle.withScanLimit(limit), false, false));
+    }
+
+    @Override
+    public Optional<TopNApplicationResult<ConnectorTableHandle>> applyTopN(
+            ConnectorSession session, ConnectorTableHandle table, long topNCount, List<SortItem> sortItems,
+            Map<String, ColumnHandle> assignments) {
+        FlightTableHandle handle = (FlightTableHandle) table;
+        if (handle.hasRowLimit() || handle.hasAggregation() || handle.constraint().isNone() || sortItems.isEmpty()
+                || Boolean.FALSE.equals(session.getProperty("topn_pushdown", Boolean.class))) {
+            return Optional.empty();
+        }
+        List<FlightTopN.Key> keys = new ArrayList<>();
+        for (SortItem item : sortItems) {
+            if (!(assignments.get(item.getName()) instanceof FlightColumnHandle column)
+                    || column.expression() != null || !supportsTopNComparison(column.type())) {
+                return Optional.empty();
+            }
+            keys.add(new FlightTopN.Key(column.remoteName(), item.getSortOrder()));
+        }
+        return Optional.of(new TopNApplicationResult<>(handle.withTopN(new FlightTopN(topNCount, keys)), false, false));
+    }
+
+    /**
+     * Selects exact numeric types that use the same ordering in Trino and DuckDB.
+     *
+     * @param type type of a physical Arrow-backed column
+     * @return whether comparison can be pushed into Flight
+     */
+    private static boolean supportsTopNComparison(Type type) {
+        return type instanceof TinyintType || type instanceof SmallintType || type instanceof IntegerType
+                || type instanceof BigintType || type instanceof DecimalType;
+    }
+
+    @Override
     public Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(
             ConnectorSession session, ConnectorTableHandle table, Constraint constraint) {
         FlightTableHandle handle = (FlightTableHandle) table;
-        if (handle.hasAggregation()) {
+        if (handle.hasAggregation() || handle.hasRowLimit()) {
             return Optional.empty();
         }
         FlightFilters.Pushdown filters = FlightFilters.split(constraint.getSummary());
@@ -322,7 +368,7 @@ public final class FlightMetadata implements ConnectorMetadata {
         FlightTableHandle handle = (FlightTableHandle) table;
         if (!completeAggregationTable.equals(handle.remoteSchema() + "." + handle.remoteTable())
                 || partitioning.appliesTo(handle.remoteSchema(), handle.remoteTable())
-                || handle.hasAggregation() || handle.constraint().isNone()
+                || handle.hasAggregation() || handle.hasRowLimit() || handle.constraint().isNone()
                 || aggregates.isEmpty() || groupingSets.size() != 1 || groupingSets.getFirst().size() != 1
                 || !(groupingSets.getFirst().getFirst() instanceof FlightColumnHandle group)
                 || group.expression() != null || !group.remoteName().matches("[A-Za-z_][A-Za-z0-9_]*")
@@ -466,7 +512,8 @@ public final class FlightMetadata implements ConnectorMetadata {
             List<Type> intermediateTypes) {
         FlightTableHandle handle = (FlightTableHandle) table;
         if (!Boolean.TRUE.equals(session.getProperty("partial_aggregation_pushdown", Boolean.class))
-                || handle.hasAggregation() || groupingSets.size() != 1 || aggregates.isEmpty()
+                || handle.hasAggregation() || handle.hasRowLimit()
+                || groupingSets.size() != 1 || aggregates.isEmpty()
                 || intermediateTypes.size() != aggregates.size()) {
             return Optional.empty();
         }

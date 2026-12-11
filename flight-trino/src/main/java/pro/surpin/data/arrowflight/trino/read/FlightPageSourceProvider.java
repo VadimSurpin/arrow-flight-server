@@ -53,12 +53,15 @@ public final class FlightPageSourceProvider implements ConnectorPageSourceProvid
                 ? handle.aggregation().map(aggregation -> aggregation.aggregates()).orElse(List.of())
                 : List.of();
         boolean complete = table instanceof FlightTableHandle handle && handle.completeSplits().isPresent();
+        long rowLimit = table instanceof FlightTableHandle handle
+                ? handle.scanLimit().orElse(Long.MAX_VALUE)
+                : Long.MAX_VALUE;
         boolean lateIn = session != null && Boolean.TRUE.equals(session.getProperty("late_in_filter", Boolean.class));
         boolean lateBloom = session != null && Boolean.TRUE.equals(session.getProperty("late_bloom_filter", Boolean.class));
         var reader = table instanceof FlightTableHandle handle && !handle.hasAggregation()
-                && dynamicFilter != DynamicFilter.EMPTY && (lateIn || lateBloom)
+                && !handle.hasRowLimit() && dynamicFilter != DynamicFilter.EMPTY && (lateIn || lateBloom)
                 ? FlightRuntimeFilters.open(service, (FlightSplit) split, flightColumns, dynamicFilter, lateIn, lateBloom)
                 : service.read((FlightSplit) split);
-        return new FlightPageSource(reader, flightColumns, aggregates, complete);
+        return new FlightPageSource(reader, flightColumns, aggregates, complete, rowLimit);
     }
 }

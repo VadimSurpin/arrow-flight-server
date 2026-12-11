@@ -24,6 +24,8 @@ import java.util.Optional;
  * @param completeSplits planned endpoints returning final aggregate values
  * @param predicates additional SQL predicates validated by the connector
  * @param scanSharing whether the session permits sharing raw table scans
+ * @param scanLimit optional maximum number of rows to produce per split
+ * @param topN optional partial Top-N evaluated in Flight
  */
 public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName schemaTableName,
                                 @JsonProperty("remoteSchema") String remoteSchema,
@@ -33,7 +35,9 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
                                 @JsonProperty("aggregation") Optional<FlightAggregation> aggregation,
                                 @JsonProperty("completeSplits") Optional<List<FlightSplit>> completeSplits,
                                 @JsonProperty("predicates") List<String> predicates,
-                                @JsonProperty("scanSharing") boolean scanSharing)
+                                @JsonProperty("scanSharing") boolean scanSharing,
+                                @JsonProperty("scanLimit") Optional<Long> scanLimit,
+                                @JsonProperty("topN") Optional<FlightTopN> topN)
         implements ConnectorTableHandle {
     /**
      * Validates the components.
@@ -47,6 +51,8 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      * @param completeSplits planned endpoints returning final aggregate values
      * @param predicates additional SQL predicates
      * @param scanSharing whether the session permits sharing raw table scans
+     * @param scanLimit maximum number of rows per split, when requested
+     * @param topN partial Top-N, when requested
      */
     @JsonCreator
     public FlightTableHandle {
@@ -58,6 +64,11 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
         aggregation = Objects.requireNonNull(aggregation, "aggregation");
         completeSplits = completeSplits == null ? Optional.empty() : completeSplits.map(List::copyOf);
         predicates = predicates == null ? List.of() : List.copyOf(predicates);
+        scanLimit = scanLimit == null ? Optional.empty() : scanLimit;
+        topN = topN == null ? Optional.empty() : topN;
+        if (scanLimit.filter(limit -> limit < 0).isPresent()) {
+            throw new IllegalArgumentException("Flight scan limit must be non-negative");
+        }
         if (completeSplits.isPresent() && columns.isEmpty()) {
             throw new IllegalArgumentException("Complete aggregation requires final output columns");
         }
@@ -82,7 +93,7 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      */
     public static FlightTableHandle of(SchemaTableName schemaTableName, String remoteSchema, String remoteTable) {
         return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, TupleDomain.all(),
-                Optional.empty(), Optional.empty(), Optional.empty(), List.of(), false);
+                Optional.empty(), Optional.empty(), Optional.empty(), List.of(), false, Optional.empty(), Optional.empty());
     }
 
     /**
@@ -92,7 +103,7 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      */
     public FlightTableHandle withScanSharing() {
         return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, constraint,
-                columns, aggregation, completeSplits, predicates, true);
+                columns, aggregation, completeSplits, predicates, true, scanLimit, topN);
     }
 
     /**
@@ -101,7 +112,8 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      * @return whether the session opted in and the connector has not rewritten the scan
      */
     public boolean supportsScanSharing() {
-        return scanSharing && constraint.isAll() && columns.isEmpty() && predicates.isEmpty() && !hasAggregation();
+        return scanSharing && constraint.isAll() && columns.isEmpty() && predicates.isEmpty()
+                && !hasRowLimit() && !hasAggregation();
     }
 
     /**
@@ -123,7 +135,7 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      */
     public FlightTableHandle withPredicates(TupleDomain<ColumnHandle> domain, List<String> expressions) {
         return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, domain,
-                columns, aggregation, completeSplits, expressions, scanSharing);
+                columns, aggregation, completeSplits, expressions, scanSharing, scanLimit, topN);
     }
 
     /**
@@ -134,7 +146,38 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
      */
     public FlightTableHandle withColumns(List<FlightColumnHandle> newColumns) {
         return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, constraint,
-                Optional.of(newColumns), aggregation, completeSplits, predicates, scanSharing);
+                Optional.of(newColumns), aggregation, completeSplits, predicates, scanSharing, scanLimit, topN);
+    }
+
+    /**
+     * Returns a scan with a local row cap.
+     *
+     * @param limit maximum rows per split
+     * @return limited scan handle
+     */
+    public FlightTableHandle withScanLimit(long limit) {
+        return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, constraint,
+                columns, aggregation, completeSplits, predicates, scanSharing, Optional.of(limit), topN);
+    }
+
+    /**
+     * Returns a scan with partial Top-N.
+     *
+     * @param ordering endpoint Top-N to request
+     * @return ordered scan handle
+     */
+    public FlightTableHandle withTopN(FlightTopN ordering) {
+        return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, constraint,
+                columns, aggregation, completeSplits, predicates, scanSharing, scanLimit, Optional.of(ordering));
+    }
+
+    /**
+     * Indicates whether moving another operation into this scan can change the rows selected by a limit.
+     *
+     * @return whether the scan already has a limit or a Top-N
+     */
+    public boolean hasRowLimit() {
+        return scanLimit.isPresent() || topN.isPresent();
     }
 
     /**
@@ -146,7 +189,7 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
     public FlightTableHandle withAggregation(FlightAggregation partialAggregation) {
         return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, constraint,
                 Optional.of(partialAggregation.outputColumns()), Optional.of(partialAggregation), Optional.empty(),
-                predicates, scanSharing);
+                predicates, scanSharing, scanLimit, topN);
     }
 
     /**
@@ -160,7 +203,7 @@ public record FlightTableHandle(@JsonProperty("schemaTableName") SchemaTableName
     public FlightTableHandle withCompleteAggregation(FlightAggregation contracts, List<FlightColumnHandle> outputs,
                                                       List<FlightSplit> splits) {
         return new FlightTableHandle(schemaTableName, remoteSchema, remoteTable, constraint,
-                Optional.of(outputs), Optional.of(contracts), Optional.of(splits), predicates, scanSharing);
+                Optional.of(outputs), Optional.of(contracts), Optional.of(splits), predicates, scanSharing, scanLimit, topN);
     }
 
     /**

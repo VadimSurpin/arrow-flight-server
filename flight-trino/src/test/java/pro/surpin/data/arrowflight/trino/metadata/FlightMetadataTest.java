@@ -58,6 +58,24 @@ class FlightMetadataTest {
     private FlightService service;
     private FlightMetadata metadata;
 
+    /** Checks that Trino keeps its global limit and that a later filter stays above the limited scan. */
+    @Test
+    void appliesOnlyAStrongerLocalLimit() {
+        var result = metadata.applyLimit(SESSION, orders(), 10).orElseThrow();
+        var limited = (FlightTableHandle) result.getHandle();
+        var id = new FlightColumnHandle("id", "ID", BigintType.BIGINT);
+        var filter = new Constraint(TupleDomain.withColumnDomains(Map.of(id, Domain.notNull(id.type()))));
+
+        assertEquals(Optional.of(10L), limited.scanLimit());
+        assertTrue(!result.isLimitGuaranteed());
+        assertTrue(metadata.applyLimit(SESSION, limited, 10).isEmpty());
+        assertTrue(metadata.applyLimit(SESSION, limited, 20).isEmpty());
+        assertEquals(Optional.of(3L), ((FlightTableHandle) metadata.applyLimit(SESSION, limited, 3)
+                .orElseThrow().getHandle()).scanLimit());
+        assertTrue(metadata.applyFilter(SESSION, limited, filter).isEmpty());
+        assertTrue(!limited.withScanSharing().supportsScanSharing());
+    }
+
     /** Checks conjunctions keep unsupported predicates and repeated application leaves the scan stable. */
     @Test
     void pushesSafeConjunctsAndKeepsResiduals() {

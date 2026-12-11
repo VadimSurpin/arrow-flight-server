@@ -31,6 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -98,6 +99,29 @@ class FlightPageSourceTest {
         Page page = new FlightPageSource(reader, List.of()).getNextPage();
         assertEquals(2, page.getPositionCount());
         assertEquals(0, page.getChannelCount());
+    }
+
+    /**
+     * Checks that a local cap truncates the final batch and closes the stream without reading another batch.
+     *
+     * @throws Exception if the mock reader fails
+     */
+    @Test
+    void stopsReadingAtLocalLimit() throws Exception {
+        FlightService.BatchReader reader = mock(FlightService.BatchReader.class);
+        when(reader.next()).thenReturn(true);
+        when(reader.root()).thenReturn(root);
+        try (FlightPageSource source = new FlightPageSource(reader, List.of(ID), List.of(), false, 3)) {
+            assertEquals(2, source.getNextPage().getPositionCount());
+            Page last = source.getNextPage();
+            assertEquals(1, last.getPositionCount());
+            assertEquals(1L, BigintType.BIGINT.getLong(last.getBlock(0), 0));
+            assertEquals(4L, source.getCompletedPositions().getAsLong());
+            assertTrue(source.isFinished());
+            assertNull(source.getNextPage());
+        }
+        verify(reader, times(2)).next();
+        verify(reader).close();
     }
 
     /**

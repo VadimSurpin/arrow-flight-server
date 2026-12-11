@@ -29,6 +29,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.StringJoiner;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -927,6 +928,14 @@ public final class DuckDbAdapter implements AutoCloseable {
 
         if (pq.filter != null && !pq.filter.isBlank()) {
             sql.append(" WHERE ").append(pq.filter);
+        }
+        if (pq.localTopN != null) {
+            var ordering = new StringJoiner(", ", " ORDER BY ", "");
+            for (var key : pq.localTopN.keys()) {
+                ordering.add(quoteIdentifier(key.column()) + (key.ascending() ? " ASC" : " DESC")
+                        + (key.nullsFirst() ? " NULLS FIRST" : " NULLS LAST"));
+            }
+            sql.append(ordering).append(" LIMIT ").append(pq.localTopN.limit());
         }
         return sql.toString();
     }

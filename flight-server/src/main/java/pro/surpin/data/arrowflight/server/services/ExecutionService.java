@@ -170,6 +170,11 @@ public final class ExecutionService {
                 LogUtil.qid(), LogUtil.node(), resolvedUris.size());
         String duckSql = DuckDbAdapter.buildSelectSql(parsedQuery,
                 DuckDbAdapter.readParquetFromClause(ducksDbPaths(resolvedUris)));
+        if (parsedQuery.localTopN != null) {
+            // Runtime join filters must not change the candidates produced by an already planned Top-N.
+            duckDbAdapter.streamSql(allocator, duckSql, listener, startListener);
+            return;
+        }
         duckSql = RuntimeInFilters.apply(duckSql, parsedQuery.columns, runtimeFilters.in());
         duckDbAdapter.streamSql(allocator, duckSql, listener, startListener, runtimeFilters.blooms());
     }
