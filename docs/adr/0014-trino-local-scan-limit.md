@@ -18,6 +18,10 @@ This follows the partial Top-N model in the Spark DataSource V2 API. Its `Suppor
 
 We also considered sorting the entire input at each endpoint and letting Trino merge ordered Arrow streams and cancel them after N rows. Early cancellation can avoid reading later batches, while DuckDB may already have sorted the full input. Local Top-N gives DuckDB a bounded operation, caps the rows returned by each endpoint, and lets Trino reuse its existing Top-N operator.
 
-The connector uses the leading `flight_local_topn` SQL hint to request endpoint-local semantics explicitly and sends the sort direction and NULL placement for every key. An older Flight server can ignore the hint because Trino still evaluates the final Top-N. Eligibility is limited to plain scans with physical integral or DECIMAL sort keys and no residual filter below the Top-N. Offsets and aggregation stay outside this pushdown.
+The connector uses the leading `flight_local_topn` SQL hint to request endpoint-local semantics explicitly and sends the sort direction and NULL placement for every key. An older Flight server can ignore the hint because Trino still evaluates the final Top-N. Eligibility is limited to plain scans with physical integral or DECIMAL sort keys and no residual filter below the Top-N. The hint applies only to plain scans and carries no offset.
 
 The optimization is enabled by default and can be disabled for a query session with `SET SESSION flight.topn_pushdown = false` for a catalog named `flight`.
+
+## LIMIT with OFFSET
+
+Trino 446 rewrites `OFFSET M LIMIT N` to an offset above a limit of `M + N` when the sum fits in a BIGINT. The same connector hooks receive the combined bound. An unordered scan caps each split at that bound, and an ordered scan can request a local Top-N of that size in DuckDB. For example, `OFFSET 100 LIMIT 10` can request up to 110 candidates per endpoint. Trino applies the offset once to the combined result. An offset without a limit imposes no local row cap.

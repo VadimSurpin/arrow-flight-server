@@ -213,6 +213,28 @@ class TrinoFlightIntegrationTest {
                 + " LIMIT 2)").getOnlyValue());
     }
 
+    /** Checks that Trino pushes the combined bound and applies the offset once across all splits. */
+    @Test
+    void appliesOffsetAfterCombiningEndpointResults() {
+        Session enabled = trino.getDefaultSession();
+        Session disabled = Session.builder(enabled).setSystemProperty("allow_pushdown_into_connectors", "false").build();
+        String query = "SELECT id FROM topn_orders ORDER BY total DESC NULLS FIRST, id ASC OFFSET 3 LIMIT 2";
+        assertEquals(trino.execute(disabled, query).getMaterializedRows(),
+                trino.execute(enabled, query).getMaterializedRows());
+        assertEquals(List.of(1L, 4L), trino.execute(enabled, query).getMaterializedRows()
+                .stream().map(row -> row.getField(0)).toList());
+        String plan = (String) trino.execute(enabled, "EXPLAIN " + query).getOnlyValue();
+        assertTrue(plan.contains("FlightTopN[limit=5") && plan.contains("RowNumber"), plan);
+
+        String unordered = "SELECT id FROM topn_orders OFFSET 3 LIMIT 2";
+        assertEquals(2, trino.execute(enabled, unordered).getRowCount());
+        String unorderedPlan = (String) trino.execute(enabled, "EXPLAIN " + unordered).getOnlyValue();
+        assertTrue(unorderedPlan.contains("scanLimit=Optional[5]") && unorderedPlan.contains("RowNumber"), unorderedPlan);
+        assertEquals(1, trino.execute(enabled, "SELECT id FROM topn_orders OFFSET 7 LIMIT 2").getRowCount());
+        assertEquals(0, trino.execute(enabled, "SELECT id FROM topn_orders OFFSET 8 LIMIT 2").getRowCount());
+        assertEquals(5, trino.execute(enabled, "SELECT id FROM topn_orders OFFSET 3").getRowCount());
+    }
+
     /** Verifies partial Top-N across three real Arrow Flight streams and the retained global Top-N. */
     @Test
     void mergesEndpointTopNInTrino() throws Exception {
