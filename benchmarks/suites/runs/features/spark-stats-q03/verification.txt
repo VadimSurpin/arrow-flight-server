@@ -1,0 +1,5 @@
+26/12/15 20:50:49 INFO SparkContext: Running Spark version 3.5.9
+26/12/15 20:50:49 INFO SparkContext: Java version 21.0.13.1
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 36.557 s - in pro.surpin.data.arrowflight.server.SparkStatsExplainTest
+[INFO] BUILD SUCCESS
+[INFO] Finished at: 2026-12-15T20:51:03+07:00

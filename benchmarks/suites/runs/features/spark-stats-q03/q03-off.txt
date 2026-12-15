@@ -1,0 +1,35 @@
+== Optimized Logical Plan ==
+GlobalLimit 10, Statistics(sizeInBytes=400.0 B, rowCount=10)
++- LocalLimit 10, Statistics(sizeInBytes=3.92E+56 B)
+   +- Sort [revenue#66 DESC NULLS LAST, o_orderdate#20 ASC NULLS FIRST], true, Statistics(sizeInBytes=3.92E+56 B)
+      +- Aggregate [l_orderkey#34L, o_orderdate#20, o_shippriority#23], [l_orderkey#34L, sum((l_extendedprice#39 * (1 - l_discount#40))) AS revenue#66, o_orderdate#20, o_shippriority#23], Statistics(sizeInBytes=3.92E+56 B)
+         +- Project [o_orderdate#20, o_shippriority#23, l_orderkey#34L, l_extendedprice#39, l_discount#40], Statistics(sizeInBytes=3.92E+56 B)
+            +- Join Inner, (l_orderkey#34L = o_orderkey#16L), Statistics(sizeInBytes=4.71E+56 B)
+               :- Project [o_orderkey#16L, o_orderdate#20, o_shippriority#23], Statistics(sizeInBytes=5.10E+37 B)
+               :  +- Join Inner, (c_custkey#0L = o_custkey#17L), Statistics(sizeInBytes=8.51E+37 B)
+               :     :- RelationV2[c_custkey#0L] tpchbench.customer, Statistics(sizeInBytes=8.0 EiB)
+               :     +- RelationV2[o_orderkey#16L, o_custkey#17L, o_orderdate#20, o_shippriority#23] tpchbench.orders, Statistics(sizeInBytes=8.0 EiB)
+               +- RelationV2[l_orderkey#34L, l_extendedprice#39, l_discount#40] tpchbench.lineitem, Statistics(sizeInBytes=8.0 EiB)
+
+== Physical Plan ==
+TakeOrderedAndProject(limit=10, orderBy=[revenue#66 DESC NULLS LAST,o_orderdate#20 ASC NULLS FIRST], output=[l_orderkey#34L,revenue#66,o_orderdate#20,o_shippriority#23])
++- *(9) HashAggregate(keys=[l_orderkey#34L, o_orderdate#20, o_shippriority#23], functions=[sum((l_extendedprice#39 * (1 - l_discount#40)))], output=[l_orderkey#34L, revenue#66, o_orderdate#20, o_shippriority#23])
+   +- *(9) HashAggregate(keys=[l_orderkey#34L, o_orderdate#20, o_shippriority#23], functions=[partial_sum((l_extendedprice#39 * (1 - l_discount#40)))], output=[l_orderkey#34L, o_orderdate#20, o_shippriority#23, sum#83, isEmpty#84])
+      +- *(9) Project [o_orderdate#20, o_shippriority#23, l_orderkey#34L, l_extendedprice#39, l_discount#40]
+         +- *(9) SortMergeJoin [o_orderkey#16L], [l_orderkey#34L], Inner
+            :- *(6) Sort [o_orderkey#16L ASC NULLS FIRST], false, 0
+            :  +- Exchange hashpartitioning(o_orderkey#16L, 4), ENSURE_REQUIREMENTS, [plan_id=104]
+            :     +- *(5) Project [o_orderkey#16L, o_orderdate#20, o_shippriority#23]
+            :        +- *(5) SortMergeJoin [c_custkey#0L], [o_custkey#17L], Inner
+            :           :- *(2) Sort [c_custkey#0L ASC NULLS FIRST], false, 0
+            :           :  +- Exchange hashpartitioning(c_custkey#0L, 4), ENSURE_REQUIREMENTS, [plan_id=88]
+            :           :     +- *(1) ColumnarToRow
+            :           :        +- BatchScan tpchbench.customer[c_custkey#0L] select c_custkey from tpchbench.customer where c_mktsegment is not null and c_mktsegment = 'BUILDING' and c_custkey is not null  RuntimeFilters: []
+            :           +- *(4) Sort [o_custkey#17L ASC NULLS FIRST], false, 0
+            :              +- Exchange hashpartitioning(o_custkey#17L, 4), ENSURE_REQUIREMENTS, [plan_id=96]
+            :                 +- *(3) ColumnarToRow
+            :                    +- BatchScan tpchbench.orders[o_orderkey#16L, o_custkey#17L, o_orderdate#20, o_shippriority#23] select o_orderkey,o_custkey,o_orderdate,o_shippriority from tpchbench.orders where o_orderdate is not null and o_orderdate < '1995-03-15' and o_custkey is not null and o_orderkey is not null  RuntimeFilters: []
+            +- *(8) Sort [l_orderkey#34L ASC NULLS FIRST], false, 0
+               +- Exchange hashpartitioning(l_orderkey#34L, 4), ENSURE_REQUIREMENTS, [plan_id=112]
+                  +- *(7) ColumnarToRow
+                     +- BatchScan tpchbench.lineitem[l_orderkey#34L, l_extendedprice#39, l_discount#40] select l_orderkey,l_extendedprice,l_discount from tpchbench.lineitem where l_shipdate is not null and l_shipdate > '1995-03-15' and l_orderkey is not null  RuntimeFilters: []

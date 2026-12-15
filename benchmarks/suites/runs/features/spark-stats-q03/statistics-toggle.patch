@@ -1,0 +1,21 @@
+diff --git a/flight-spark/src/main/java/pro/surpin/data/arrowflight/client/spark/read/FlightScan.java b/flight-spark/src/main/java/pro/surpin/data/arrowflight/client/spark/read/FlightScan.java
+--- a/flight-spark/src/main/java/pro/surpin/data/arrowflight/client/spark/read/FlightScan.java
++++ b/flight-spark/src/main/java/pro/surpin/data/arrowflight/client/spark/read/FlightScan.java
+@@ -288,12 +288,14 @@
+      */
+     @Override
+     public Statistics estimateStatistics() {
+-        long tableBytes = this.table.getEstimatedBytes();
+-        long tableRows = this.table.getEstimatedRows();
++        boolean enabled = Boolean.parseBoolean(
++                FlightScanBuilder.sparkSetting("spark.flight.statistics.enabled", "true"));
++        long tableBytes = enabled ? this.table.getEstimatedBytes() : -1;
++        long tableRows = enabled ? this.table.getEstimatedRows() : -1;
+         StructType schema = readSchema();
+         Map<NamedReference, ColumnStatistics> columns = Collections.emptyMap();
+         double selectivity = 1.0;
+-        if (!this.aggregated && schema != null && this.table.getName() != null) {
++        if (enabled && !this.aggregated && schema != null && this.table.getName() != null) {
+             Set<String> names = new LinkedHashSet<>(Arrays.stream(schema.fields()).map(f -> f.name()).toList());
+             names.addAll(FilterSelectivity.columns(this.filters, this.predicates));
+             Optional<FlightColumnStatistics.Answer> answer =
