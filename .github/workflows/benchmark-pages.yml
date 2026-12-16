@@ -1,39 +1,132 @@
 name: Benchmark Pages
 
 on:
+  pull_request:
+    branches: [main]
   push:
-    branches:
-      - main
-      - feature/bench-mark
-    paths:
-      - pages/**
-      - .github/workflows/benchmark-pages.yml
-
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: benchmark-pages
-  cancel-in-progress: true
+  group: benchmark-pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  deploy:
-    runs-on: ubuntu-latest
-
+  perf:
+    name: perf
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      pages-artifact: ${{ steps.bundle.outputs.name }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Verify Pages bundle
-        run: |
-          test -f pages/index.html
-          test -f pages/benchmarks.json
-
-      - name: Publish benchmark site
-        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./pages
-          keep_files: true
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Choose the PR base, previous main tip or first parent
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -z "$BEFORE" || "$BEFORE" =~ ^0+$ ]]; then
+            BEFORE=$(git rev-parse HEAD^1)
+          fi
+          echo "BASE_SHA=$BEFORE" >> "$GITHUB_ENV"
+          echo "SPARK_USER=$(id -un)" >> "$GITHUB_ENV"
+
+      # Hash only the candidate POMs so perf can reuse the main CI Maven cache.
+      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          java-version: 21
+          distribution: temurin
+          cache: maven
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: baseline
+          persist-credentials: false
+
+      - name: Check regression rules and dashboard rendering
+        run: python3 -m unittest discover -s benchmarks/ci
+
+      - name: Measure both revisions on one dataset
+        run: |
+          python3 -m venv "$RUNNER_TEMP/perf"
+          "$RUNNER_TEMP/perf/bin/pip" install duckdb==1.4.1
+          "$RUNNER_TEMP/perf/bin/python" benchmarks/ci/perf.py
+
+      - name: Prepare dashboard with the current results
+        run: |
+          cp -a pages site
+          python3 benchmarks/ci/pages_report.py benchmarks/ci/results/ci-tpch.json site
+
+      - name: Save timings and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tpch-perf
+          overwrite: true
+          path: |
+            benchmarks/ci/results/
+            flight-spark/target/surefire-reports/*SparkTpchPerfTest*
+            baseline/flight-spark/target/surefire-reports/*SparkTpchPerfTest*
+
+      - name: Include existing coverage reports
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          legacy=$(git ls-remote origin refs/heads/gh-pages)
+          if [[ -n "$legacy" ]]; then
+            git fetch --depth=1 origin refs/heads/gh-pages
+            git archive FETCH_HEAD | tar --extract --directory site --skip-old-files
+          fi
+          echo "name=github-pages-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+        id: bundle
+
+      - name: Upload Pages bundle
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          name: ${{ steps.bundle.outputs.name }}
+          path: site
+
+  deploy:
+    needs: perf
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy dashboard
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: ${{ needs.perf.outputs.pages-artifact }}
+
+      - name: Verify the public dashboard and run link
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          site="${PAGE_URL%/}"
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          for attempt in {1..12}; do
+            if curl -fsSL --max-time 10 "$site/ci-tpch.json?run=$GITHUB_RUN_ID-$attempt" -o report.json &&
+               jq -e --arg sha "$GITHUB_SHA" --arg url "$run" '.revision == $sha and .run_url == $url' report.json &&
+               curl -fsSL --max-time 10 "$site/?run=$GITHUB_RUN_ID-$attempt" -o index.html &&
+               grep -Fq "href=\"$run\"" index.html; then
+              echo "[Open verified dashboard]($site/#ci-tpch) · [Measurements]($site/ci-tpch.json)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Pages did not serve this benchmark run"
+          exit 1
