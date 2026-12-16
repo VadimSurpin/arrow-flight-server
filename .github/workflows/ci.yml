@@ -111,7 +111,7 @@ jobs:
           java-version: 21
           distribution: temurin
           cache: maven
-      - run: mvn test -P integration --batch-mode --errors --fail-at-end
+      - run: mvn --settings .github/maven-settings.xml test -P integration --batch-mode --errors --fail-at-end
 
   coverage:
     runs-on: ubuntu-latest

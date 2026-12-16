@@ -52,7 +52,9 @@ def measure(source, output, env):
     """Run the same test source in each checkout and require fresh output."""
     if output.exists():
         raise FileExistsError(output)
-    subprocess.run(["mvn", "-B", "-ntp", "-Pperf", "-pl", "flight-spark", "-am", "test",
+    # The baseline checkout can predate the CI settings file.
+    subprocess.run(["mvn", "--settings", str(ROOT / ".github/maven-settings.xml"),
+                    "-B", "-ntp", "-Pperf", "-pl", "flight-spark", "-am", "test",
                     "-Dtest=SparkTpchPerfTest", "-Dsurefire.failIfNoSpecifiedTests=false",
                     "-Djacoco.skip=true"], cwd=source, check=True,
                    env={**env, "PERF_OUTPUT": str(output)})

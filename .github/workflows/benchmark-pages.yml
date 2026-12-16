@@ -37,17 +37,18 @@ jobs:
           echo "BASE_SHA=$BEFORE" >> "$GITHUB_ENV"
           echo "SPARK_USER=$(id -un)" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.BASE_SHA }}
-          path: baseline
-          persist-credentials: false
-
+      # Hash only the candidate POMs so perf can reuse the main CI Maven cache.
       - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
         with:
           java-version: 21
           distribution: temurin
           cache: maven
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: baseline
+          persist-credentials: false
 
       - name: Check regression rules and dashboard rendering
         run: python3 -m unittest discover -s benchmarks/ci

@@ -19,6 +19,20 @@ def sample(**times):
 
 
 class PerformanceTest(unittest.TestCase):
+    def test_both_revisions_use_candidate_maven_settings(self):
+        settings = perf.ROOT / ".github/maven-settings.xml"
+        self.assertTrue(settings.is_file())
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "samples.json"
+            for source in (perf.ROOT / "baseline", perf.ROOT):
+                with patch.object(perf.subprocess, "run") as run:
+                    run.side_effect = lambda *args, **kwargs: output.write_text("{}", encoding="utf-8")
+                    perf.measure(source, output, {})
+                    command = run.call_args.args[0]
+                    self.assertEqual(str(settings), command[command.index("--settings") + 1])
+                    self.assertEqual(source, run.call_args.kwargs["cwd"])
+                output.unlink()
+
     def test_limit_is_strict_and_outliers_do_not_change_median(self):
         new = sample(q01=120, q06=120.01, q14=80)
         new["queries"]["q01"]["flight"][-1] = 900
