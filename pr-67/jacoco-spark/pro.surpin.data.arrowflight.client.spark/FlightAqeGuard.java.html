@@ -47,9 +47,9 @@ import java.util.WeakHashMap;
      */
     public static boolean installed() {
         try {
-<span class="nc" id="L50">            return SparkSession.active().conf().get(&quot;spark.sql.extensions&quot;, &quot;&quot;).contains(FlightAqeGuard.class.getName());</span>
-<span class="fc" id="L51">        } catch (RuntimeException e) {</span>
-<span class="fc" id="L52">            return false;</span>
+<span class="fc" id="L50">            return SparkSession.active().conf().get(&quot;spark.sql.extensions&quot;, &quot;&quot;).contains(FlightAqeGuard.class.getName());</span>
+<span class="nc" id="L51">        } catch (RuntimeException e) {</span>
+<span class="nc" id="L52">            return false;</span>
         }
     }
 

@@ -251,23 +251,23 @@ public final class FlightScanBuilder implements ScanBuilder, SupportsPushDownV2F
 <span class="fc" id="L251">    }</span>
 
     private boolean retainsFilters(List&lt;Predicate&gt; pushed) {
-<span class="pc bpc" id="L254" title="1 of 2 branches missed.">        if (!&quot;auto&quot;.equalsIgnoreCase(this.retainMode)) {</span>
+<span class="fc bfc" id="L254" title="All 2 branches covered.">        if (!&quot;auto&quot;.equalsIgnoreCase(this.retainMode)) {</span>
 <span class="fc" id="L255">            return shouldRetain(this.retainMode, -1, 1.0, this.retainMaxRows, this.retainMaxSelectivity);</span>
         }
-<span class="nc" id="L257">        StructType schema = this.table.getSparkSchema();</span>
-<span class="nc bnc" id="L258" title="All 6 branches missed.">        if (this.table.getName() == null || schema == null || schema.fields().length == 0) {</span>
+<span class="fc" id="L257">        StructType schema = this.table.getSparkSchema();</span>
+<span class="pc bpc" id="L258" title="3 of 6 branches missed.">        if (this.table.getName() == null || schema == null || schema.fields().length == 0) {</span>
 <span class="nc" id="L259">            return false;</span>
         }
-<span class="nc" id="L261">        Predicate[] predicates = pushed.toArray(new Predicate[0]);</span>
-<span class="nc" id="L262">        Set&lt;String&gt; columns = new LinkedHashSet&lt;&gt;(FilterSelectivity.columns(this.pdFilters, predicates));</span>
-<span class="nc" id="L263">        columns.add(schema.fields()[0].name());</span>
-<span class="nc" id="L264">        return FlightColumnStatistics.fetch(this.configuration, this.table.getName(), columns).map(answer -&gt; {</span>
+<span class="fc" id="L261">        Predicate[] predicates = pushed.toArray(new Predicate[0]);</span>
+<span class="fc" id="L262">        Set&lt;String&gt; columns = new LinkedHashSet&lt;&gt;(FilterSelectivity.columns(this.pdFilters, predicates));</span>
+<span class="fc" id="L263">        columns.add(schema.fields()[0].name());</span>
+<span class="fc" id="L264">        return FlightColumnStatistics.fetch(this.configuration, this.table.getName(), columns).map(answer -&gt; {</span>
 <span class="nc bnc" id="L265" title="All 2 branches missed.">            Map&lt;String, FlightColumnStatistics.Column&gt; byName = answer.columns() == null ? Map.of()</span>
 <span class="nc" id="L266">                    : answer.columns();</span>
 <span class="nc" id="L267">            double selectivity = FilterSelectivity.of(this.pdFilters, predicates, byName, answer.rows());</span>
 <span class="nc" id="L268">            return shouldRetain(this.retainMode, answer.rows(), selectivity, this.retainMaxRows,</span>
                     this.retainMaxSelectivity);
-<span class="nc" id="L270">        }).orElse(false);</span>
+<span class="fc" id="L270">        }).orElse(false);</span>
     }
 
     /**
@@ -290,9 +290,9 @@ public final class FlightScanBuilder implements ScanBuilder, SupportsPushDownV2F
 
     static String sparkSetting(String key, String fallback) {
         try {
-<span class="nc" id="L293">            return org.apache.spark.sql.SparkSession.active().conf().get(key, fallback);</span>
-<span class="fc" id="L294">        } catch (RuntimeException e) {</span>
-<span class="fc" id="L295">            return fallback;</span>
+<span class="fc" id="L293">            return org.apache.spark.sql.SparkSession.active().conf().get(key, fallback);</span>
+<span class="nc" id="L294">        } catch (RuntimeException e) {</span>
+<span class="nc" id="L295">            return fallback;</span>
         }
     }
 
