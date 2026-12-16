@@ -7,7 +7,7 @@ Arrow Flight Server,pro.surpin.data.arrowflight.server.model,AppConfig,0,84,0,0,
 Arrow Flight Server,pro.surpin.data.arrowflight.server.model,FileAssignment,0,9,0,0,0,1,0,1,0,1
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,KeySeparation.Range,0,9,0,0,0,1,0,1,0,1
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,ParquetQueryParser,71,974,19,95,18,220,22,54,4,15
-Arrow Flight Server,pro.surpin.data.arrowflight.server.services,TableStatisticsService,154,753,30,71,26,148,29,47,3,22
+Arrow Flight Server,pro.surpin.data.arrowflight.server.services,TableStatisticsService,155,752,31,70,27,147,30,46,3,22
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,ClusterService.LocalHandle,0,9,0,0,0,1,0,1,0,1
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,RuntimeFilters.Bloom,0,9,0,0,0,1,0,1,0,1
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,QueryPlanner.ClusterSnapshot,0,9,0,0,0,1,0,1,0,1
@@ -24,8 +24,8 @@ Arrow Flight Server,pro.surpin.data.arrowflight.server.services,TableStatisticsS
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,ExecutionService,1260,396,154,69,255,87,105,44,21,15
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,ParquetQueryParser.JoinTable,0,12,0,0,0,1,0,1,0,1
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,RuntimeInFilters.Filter,0,9,0,0,0,1,0,1,0,1
-Arrow Flight Server,pro.surpin.data.arrowflight.server.services,CompleteGroups,0,32,0,2,0,4,0,4,0,3
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,EndpointTicketCodec,67,311,21,27,16,60,21,11,0,8
+Arrow Flight Server,pro.surpin.data.arrowflight.server.services,CompleteGroups,0,32,0,2,0,4,0,4,0,3
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,ClusterService,179,642,25,39,40,142,25,38,8,23
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,TableStatisticsService.ColumnAggregate,0,9,0,0,0,3,0,1,0,1
 Arrow Flight Server,pro.surpin.data.arrowflight.server.services,QueryPlanner,440,1048,58,74,83,193,46,66,9,37
@@ -76,7 +76,7 @@ Arrow Flight Server,pro.surpin.data.arrowflight.server,AllowAllAuthorization,4,4
 Arrow Flight Server,pro.surpin.data.arrowflight.server,CacheLimits,1,43,3,7,1,10,3,4,0,2
 Arrow Flight Server,pro.surpin.data.arrowflight.server,SecurityProviders,30,294,20,58,6,64,20,31,0,10
 Arrow Flight Server,pro.surpin.data.arrowflight.server,InsecureFlightAuthentication,4,5,0,0,2,2,2,2,2,2
-Arrow Flight Server,pro.surpin.data.arrowflight.server,LogUtil,120,104,16,10,26,25,14,11,4,8
+Arrow Flight Server,pro.surpin.data.arrowflight.server,LogUtil,133,91,17,9,27,24,15,10,4,8
 Arrow Flight Server,pro.surpin.data.arrowflight.server,HadoopArrowFlightServer.new MembershipAdapter() {...},19,0,0,0,5,0,2,0,2,0
 Arrow Flight Server,pro.surpin.data.arrowflight.server,ServerModule,133,51,2,0,27,12,13,4,12,4
 Arrow Flight Server,pro.surpin.data.arrowflight.server,HadoopArrowFlightServer,544,159,32,20,137,32,26,11,6,5
