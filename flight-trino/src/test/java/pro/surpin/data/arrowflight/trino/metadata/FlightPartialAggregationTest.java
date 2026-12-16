@@ -3,6 +3,7 @@ package pro.surpin.data.arrowflight.trino.metadata;
 import pro.surpin.data.arrowflight.client.query.Endpoint;
 import pro.surpin.data.arrowflight.client.query.QueryEndpoints;
 import pro.surpin.data.arrowflight.trino.client.FlightService;
+import pro.surpin.data.arrowflight.trino.client.FlightTableStatistics;
 import pro.surpin.data.arrowflight.trino.config.FlightPartitioning;
 import pro.surpin.data.arrowflight.trino.read.FlightSplit;
 import pro.surpin.data.arrowflight.trino.read.FlightSplitManager;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -154,6 +156,82 @@ class FlightPartialAggregationTest {
         }
         verify(service).plan(sql);
         verifyNoMoreInteractions(service);
+    }
+
+    /**
+     * Checks key selection, grouping order and reuse of the approved multi-column tickets.
+     *
+     * @throws Exception if statistics or split retrieval fails
+     */
+    @Test
+    void selectsMostSeparableKeyWithoutReorderingGroups() throws Exception {
+        FlightService service = mock(FlightService.class);
+        var metadata = new FlightMetadata(service, "", null, FlightPartitioning.NONE, "S.T");
+        var other = new FlightColumnHandle("other", "Other", io.trino.spi.type.IntegerType.INTEGER);
+        var candidates = List.of("Key", "Other");
+        String json = """
+                {"columns":{"Key":{"separableGroups":2},"Other":{"separableGroups":4}}}
+                """;
+        when(service.tableStatistics("S", "T", candidates))
+                .thenReturn(Optional.of(FlightTableStatistics.parse(json.getBytes(StandardCharsets.UTF_8))));
+        String sql = "/*+ complete_groups(Other) */ SELECT Key, Value, Other, COUNT(*) AS __flight_count_0"
+                + " FROM S.T GROUP BY Key, Value, Other";
+        FieldType bigint = FieldType.nullable(new ArrowType.Int(64, true));
+        Schema schema = new Schema(List.of(new Field("Key", bigint, null),
+                Field.nullable("Value", new ArrowType.Utf8()), Field.nullable("Other", new ArrowType.Int(32, true)),
+                new Field("__flight_count_0", bigint, null)));
+        when(service.plan(sql)).thenReturn(new QueryEndpoints(schema, new Endpoint[] {
+                new Endpoint(new URI[0], new byte[] {3}), new Endpoint(new URI[0], new byte[] {4})}));
+        var result = metadata.applyAggregation(session(false), TABLE, List.of(count(List.of())),
+                INPUTS, List.of(List.of(KEY, VALUE, other))).orElseThrow();
+        var handle = (FlightTableHandle) result.getHandle();
+        assertEquals(List.of(KEY, VALUE, other), handle.aggregation().orElseThrow().groupingColumns());
+        try (var source = new FlightSplitManager(service, "").getSplits(FlightTransactionHandle.INSTANCE,
+                session(false), handle, DynamicFilter.EMPTY, Constraint.alwaysTrue())) {
+            assertEquals(List.of(new FlightSplit(List.of(), new byte[] {3}), new FlightSplit(List.of(), new byte[] {4})),
+                    source.getNextBatch(100).get().getSplits());
+        }
+        verify(service).tableStatistics("S", "T", candidates);
+        verify(service).plan(sql);
+        verifyNoMoreInteractions(service);
+    }
+
+    /**
+     * Checks ties, missing ranges, incompatible plans and unsupported grouping columns.
+     *
+     * @throws Exception if statistics cannot be parsed
+     */
+    @Test
+    void declinesUnconfirmedMultiColumnGroups() throws Exception {
+        FlightService service = mock(FlightService.class);
+        var metadata = new FlightMetadata(service, "", null, FlightPartitioning.NONE, "S.T");
+        var other = new FlightColumnHandle("other", "Other", BIGINT);
+        var groups = List.of(List.<ColumnHandle>of(KEY, other));
+        var aggregate = List.of(count(List.of()));
+        var computed = new FlightColumnHandle("x", "X", BIGINT, false, "Key + 1");
+        for (var invalid : List.of(List.of(VALUE), List.of(KEY, KEY), List.of(KEY, computed),
+                List.of(KEY, new FlightColumnHandle("x", "bad name", BIGINT)),
+                List.of(KEY, new FlightColumnHandle("x", "X", DOUBLE)))) {
+            assertTrue(metadata.applyAggregation(session(false), TABLE, aggregate, INPUTS,
+                    List.of(List.copyOf(invalid))).isEmpty());
+        }
+        verifyNoInteractions(service);
+        String missing = """
+                {"columns":{"Key":{"separableGroups":1}}}
+                """;
+        String tie = """
+                {"columns":{"Key":{"separableGroups":2},"Other":{"separableGroups":2}}}
+                """;
+        when(service.tableStatistics("S", "T", List.of("Key", "Other"))).thenReturn(Optional.empty())
+                .thenReturn(Optional.of(FlightTableStatistics.parse(missing.getBytes(StandardCharsets.UTF_8))))
+                .thenReturn(Optional.of(FlightTableStatistics.parse(tie.getBytes(StandardCharsets.UTF_8))));
+        String sql = "/*+ complete_groups(Key) */ SELECT Key, Other, COUNT(*) AS __flight_count_0 FROM S.T GROUP BY Key, Other";
+        when(service.plan(sql)).thenReturn(new QueryEndpoints(new Schema(List.of()), new Endpoint[0]))
+                .thenThrow(CallStatus.INTERNAL.toRuntimeException());
+        for (int attempt = 0; attempt < 4; attempt++) {
+            assertTrue(metadata.applyAggregation(session(false), TABLE, aggregate, INPUTS, groups).isEmpty());
+        }
+        verify(service, org.mockito.Mockito.times(2)).plan(sql);
     }
 
     /** Checks that unsupported scans are declined before requesting tickets and authorization errors propagate. */

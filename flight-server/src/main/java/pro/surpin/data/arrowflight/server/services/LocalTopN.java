@@ -36,13 +36,13 @@ public record LocalTopN(List<Key> keys, long limit) {
      * @return the local Top-N for the scan
      */
     static LocalTopN parse(Select<?> select, DSLContext context) {
+        Object value = select.$limit() instanceof Param<?> parameter ? parameter.getValue() : null;
         if (select.$distinct() || !select.$distinctOn().isEmpty() || select.$offset() != null
                 || select.$limitPercent() || select.$limitWithTies() || select.$orderBy().isEmpty()
-                || !(select.$limit() instanceof Param<?> parameter)
-                || !(parameter.getValue() instanceof Integer || parameter.getValue() instanceof Long)) {
+                || !(value instanceof Integer || value instanceof Long)) {
             throw new IllegalArgumentException("Flight local Top-N requires ORDER BY and an integer LIMIT on a plain scan");
         }
-        long limit = ((Number) parameter.getValue()).longValue();
+        long limit = ((Number) value).longValue();
         if (limit < 0) {
             throw new IllegalArgumentException("Flight local Top-N requires a non-negative LIMIT");
         }

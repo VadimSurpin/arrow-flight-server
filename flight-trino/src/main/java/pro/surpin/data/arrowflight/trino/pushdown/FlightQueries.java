@@ -32,12 +32,12 @@ public final class FlightQueries {
      * Requests aggregates for whole groups from a single Flight plan.
      *
      * @param table input table
-     * @param aggregation aggregate contracts and one physical grouping column
+     * @param aggregation aggregate contracts and all physical grouping columns
+     * @param key grouping column used to keep equal keys on the same endpoint
      * @param columnQuote identifier quote
      * @return SQL with the complete-groups hint
      */
-    public static String complete(FlightTableHandle table, FlightAggregation aggregation, String columnQuote) {
-        String key = aggregation.groupingColumns().getFirst().remoteName();
+    public static String complete(FlightTableHandle table, FlightAggregation aggregation, String key, String columnQuote) {
         return "/*+ complete_groups(" + key + ") */ " + select(table.withAggregation(aggregation), columnQuote);
     }
 

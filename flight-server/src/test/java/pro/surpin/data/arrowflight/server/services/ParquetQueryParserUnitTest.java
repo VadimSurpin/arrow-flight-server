@@ -8,6 +8,15 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ParquetQueryParserUnitTest {
 
+    /** Checks that an unbound local Top-N limit is rejected before numeric conversion. */
+    @Test
+    @org.junit.jupiter.api.Tag("unit")
+    void rejectsUnboundLocalLimit() {
+        var context = org.jooq.impl.DSL.using(org.jooq.SQLDialect.DEFAULT);
+        var select = context.parser().parseSelect("SELECT id FROM s.t ORDER BY id ASC NULLS LAST LIMIT ?");
+        assertThrows(IllegalArgumentException.class, () -> LocalTopN.parse(select, context));
+    }
+
     // ── flattenSubqueryWrapper (private) ──────────────────────────────────
 
     @Test

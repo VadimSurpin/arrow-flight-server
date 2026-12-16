@@ -29,6 +29,6 @@ The diagram shows patched Trino with partial aggregation enabled and Flight colo
 | --- | --- | --- |
 | Ordinary scan | Read rows with supported filters and projections. | Evaluate remaining operations and aggregate the rows. |
 | Partial aggregation | Aggregate each endpoint's input. | Merge intermediate states across endpoints. This path uses the Trino 446 patch and a session setting. |
-| Complete grouped aggregation | Keep files that can share a grouping key together using `complete_groups` and return complete groups. | Read the accepted endpoint list and expose final values. This path requires an explicitly configured immutable table and one supported integer grouping key. |
+| Complete grouped aggregation | Keep files that can share a grouping key together using `complete_groups` and return complete groups. | Read the accepted endpoint list and expose final values. This path requires an explicitly configured immutable table and at least one eligible integer key among the grouping columns. |
 
 [Trino catalog and supported operations](../integrations/trino-native.md) · [Why Trino needs a patch for partial aggregation](../adr/0011-trino-partial-aggregation.md) · [Why complete aggregation keeps its planned endpoints](../adr/0012-complete-group-endpoints.md).

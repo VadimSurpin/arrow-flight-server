@@ -49,7 +49,7 @@ SET SESSION flight.partial_aggregation_pushdown = true;
 EXPLAIN (TYPE DISTRIBUTED) SELECT count(*) FROM flight.test_schema.test_table;
 ```
 
-In an accepted partial plan, look for a final Trino aggregation above the state-producing scan. Supported partial grouping keys include integer, Boolean and VARCHAR columns. Complete mode requires a published immutable table, one physical INTEGER or BIGINT grouping key, no independent connector partitioning for that table and a server that enforces `complete_groups`. Enable it only while those files remain at their published paths.
+In an accepted partial plan, look for a final Trino aggregation above the state-producing scan. Supported partial grouping keys include integer, Boolean and VARCHAR columns. Complete mode requires a published immutable table, one or more supported physical grouping columns including at least one INTEGER or BIGINT key, no independent connector partitioning for that table and a server that enforces `complete_groups`. Enable it only while those files remain at their published paths.
 
 | Aggregate on physical columns | Eligible inputs |
 | --- | --- |

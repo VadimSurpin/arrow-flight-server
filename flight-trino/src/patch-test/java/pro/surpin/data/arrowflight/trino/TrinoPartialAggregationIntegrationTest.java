@@ -43,6 +43,7 @@ class TrinoPartialAggregationIntegrationTest {
     private static final List<String> QUERIES = Collections.synchronizedList(new ArrayList<>());
     private static final java.util.concurrent.atomic.AtomicInteger SINGLE_FLIGHT_READS = new java.util.concurrent.atomic.AtomicInteger();
     private static final java.util.concurrent.atomic.AtomicInteger FAILURE_BATCHES = new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger MULTI_KEY_READS = new java.util.concurrent.atomic.AtomicInteger();
     private static TestFlightServerHelper flight;
     private static DistributedQueryRunner trino;
     @TempDir
@@ -126,7 +127,8 @@ class TrinoPartialAggregationIntegrationTest {
         }
         writeLogicalTypeTable();
         writeRandomizedTable();
-        flight = TestFlightServerHelper.builder().dataDir(data.toString()).start();
+        writeMultiKeyTable();
+        flight = TestFlightServerHelper.builder().dataDir(data.toString()).maxEndpointsPerServer(6).start();
         trino = DistributedQueryRunner.builder(testSessionBuilder().setCatalog("flight")
                         .setSchema("test_schema").build())
                 .setWorkerCount(0)
@@ -147,6 +149,10 @@ class TrinoPartialAggregationIntegrationTest {
         Map<String, String> completeCount = new java.util.HashMap<>(singleEndpoint);
         completeCount.put("flight.complete-aggregation-table", "test_schema.complete_count");
         trino.createCatalog("complete_flight", "recording_flight", completeCount);
+        Map<String, String> multi = new java.util.HashMap<>(singleEndpoint);
+        multi.put("flight.complete-aggregation-table", "test_schema.multi_key");
+        trino.createCatalog("multi_flight", "recording_flight", multi);
+        trino.createCatalog("declined_flight", "recording_flight", multi);
         Map<String, String> nullableCount = new java.util.HashMap<>(singleEndpoint);
         nullableCount.put("flight.complete-aggregation-table", "test_schema.grouped");
         trino.createCatalog("nullable_flight", "recording_flight", nullableCount);
@@ -163,6 +169,23 @@ class TrinoPartialAggregationIntegrationTest {
         randomizedEndpoints.put("flight.partition.table", "test_schema.randomized");
         randomizedEndpoints.put("flight.partition.predicates", "id % 6 = 0;id % 6 = 1;id % 6 = 2;id % 6 = 3;id % 6 = 4;id % 6 = 5");
         trino.createCatalog("randomized_flight", "recording_flight", randomizedEndpoints);
+    }
+
+    /**
+     * Writes three disjoint customer ranges with each customer and product pair repeated across two files.
+     *
+     * @throws Exception if the fixture cannot be written
+     */
+    private static void writeMultiKeyTable() throws Exception {
+        Path directory = Files.createDirectories(data.resolve("test_schema/multi_key"));
+        try (var connection = DriverManager.getConnection("jdbc:duckdb:"); var statement = connection.createStatement()) {
+            for (int file = 0; file < 6; file++) {
+                String path = directory.resolve("part-" + file + ".parquet").toString().replace("'", "''");
+                statement.execute("COPY (SELECT (id % 2)::INTEGER product_id, (id // 2) % 40 + " + (file / 2 * 40)
+                        + " AS customer_id, CASE WHEN id % 7 <> 0 THEN (id + " + file + ")::DOUBLE END price"
+                        + " FROM range(10000) t(id)) TO '" + path + "' (FORMAT PARQUET)");
+            }
+        }
     }
 
     /**
@@ -326,6 +349,61 @@ class TrinoPartialAggregationIntegrationTest {
         String nullable = "SELECT k, count(*) FROM %s.test_schema.grouped GROUP BY k ORDER BY k NULLS FIRST";
         assertEquals(trino.execute(session, nullable.formatted("single_flight")).getMaterializedRows(),
                 trino.execute(session, nullable.formatted("nullable_flight")).getMaterializedRows());
+    }
+
+    /** Checks multi-key grouping, plan acceptance and input metrics for equivalent Trino queries. */
+    @Test
+    void comparesMultiKeyAggregationModes() {
+        String sql = "SELECT product_id, customer_id, count(*), avg(price) FROM %s.test_schema.multi_key"
+                + " GROUP BY product_id, customer_id ORDER BY product_id, customer_id";
+        Session ordinary = session(false, 4);
+        String nativeSql = sql.formatted("single_flight");
+        String completeSql = sql.formatted("multi_flight");
+        String rejectedSql = sql.formatted("declined_flight");
+        var expected = trino.execute(ordinary, nativeSql);
+        assertEquals(240, expected.getRowCount());
+        QUERIES.clear();
+        var rejected = trino.execute(ordinary, rejectedSql);
+        assertEquals(expected.getTypes(), rejected.getTypes());
+        assertEquals(expected.getMaterializedRows(), rejected.getMaterializedRows());
+        assertTrue(QUERIES.stream().anyMatch(query -> query.startsWith("/*+ complete_groups(customer_id) */")),
+                QUERIES.toString());
+        String fallback = (String) trino.execute(ordinary, "EXPLAIN " + rejectedSql).getOnlyValue();
+        assertTrue(fallback.contains("Aggregate["), fallback);
+        String approved = (String) trino.execute(ordinary, "EXPLAIN " + completeSql).getOnlyValue();
+        assertTrue(approved.contains("__flight_count_0"), approved);
+        assertFalse(approved.contains("Aggregate["), approved);
+
+        var manager = trino.getCoordinator().getQueryManager();
+        var modes = List.of("native", "partial", "complete");
+        var sessions = List.of(ordinary, session(true, 4), ordinary);
+        int repetitions = Math.max(0, Integer.getInteger("flight.groups.repetitions", 0));
+        for (int run = 0; run <= repetitions; run++) {
+            for (int step = 0; step < modes.size(); step++) {
+                int mode = (step + run) % modes.size();
+                String query = mode == 2 ? completeSql : nativeSql;
+                QUERIES.clear();
+                MULTI_KEY_READS.set(0);
+                var result = trino.execute(sessions.get(mode), query);
+                assertEquals(expected.getTypes(), result.getTypes());
+                assertEquals(expected.getMaterializedRows(), result.getMaterializedRows());
+                if (mode == 2) {
+                    assertEquals(3, MULTI_KEY_READS.get());
+                    assertTrue(QUERIES.stream().anyMatch(text -> text.startsWith("/*+ complete_groups(customer_id) */")
+                            && text.contains("GROUP BY product_id, customer_id")), QUERIES.toString());
+                }
+                var latest = manager.getQueries().stream().filter(info -> info.getQuery().equals(query))
+                        .max(java.util.Comparator.comparing(info -> info.getQueryId().toString())).orElseThrow();
+                var stats = manager.getFullQueryInfo(latest.getQueryId()).getQueryStats();
+                assertEquals(List.of(60_000L, 480L, 240L).get(mode).longValue(), stats.getPhysicalInputPositions(),
+                        QUERIES.toString());
+                if (run > 0) {
+                    System.out.println("multi_key mode=%s run=%d rows=%d input_bytes=%d elapsed_ms=%d".formatted(
+                            modes.get(mode), run, stats.getPhysicalInputPositions(),
+                            stats.getPhysicalInputDataSize().toBytes(), stats.getElapsedTime().toMillis()));
+                }
+            }
+        }
     }
 
     /** Compares final grouped numeric results, NULL counts and native fallback against Trino. */
@@ -1155,15 +1233,20 @@ class TrinoPartialAggregationIntegrationTest {
             FlightConfig config = FlightConfig.fromProperties(properties);
             CoreFlightService service = spy(new CoreFlightService(config.toClientConfiguration()));
             doAnswer(invocation -> {
-                QUERIES.add(invocation.getArgument(0));
+                String sql = invocation.getArgument(0);
+                QUERIES.add(sql);
+                if (catalogName.equals("declined_flight") && sql.startsWith("/*+ complete_groups(")) {
+                    throw org.apache.arrow.flight.CallStatus.INTERNAL.toRuntimeException();
+                }
                 if (catalogName.equals("empty_flight")) {
                     return new QueryEndpoints(null, new Endpoint[0]);
                 }
                 return invocation.callRealMethod();
             }).when(service).plan(anyString());
-            if (catalogName.equals("single_flight")) {
+            if (catalogName.equals("single_flight") || catalogName.equals("multi_flight")) {
+                var reads = catalogName.equals("single_flight") ? SINGLE_FLIGHT_READS : MULTI_KEY_READS;
                 doAnswer(invocation -> {
-                    SINGLE_FLIGHT_READS.incrementAndGet();
+                    reads.incrementAndGet();
                     return invocation.callRealMethod();
                 }).when(service).read(org.mockito.ArgumentMatchers.any());
             }

@@ -84,10 +84,13 @@ computed predicates and joins with a join condition.
 ### Complete grouped aggregation
 
 Set `flight.complete-aggregation-table=test_schema.orders` in the catalog to
-enable complete aggregation for a table grouped by one physical INTEGER or
-BIGINT column. Use a Flight server that enforces `complete_groups` and a published
-table whose files are retained unchanged at their paths throughout planning and
-execution.
+enable complete aggregation for a table grouped by physical columns with at
+least one INTEGER or BIGINT key. For multiple keys the connector chooses the
+integer column with the highest `separableGroups` above one. The query keeps
+all grouping columns. Missing eligible ranges leave the merge in Trino.
+Use a Flight server that enforces `complete_groups` and a published table whose
+files are retained unchanged at their paths throughout planning and execution.
+[Key selection and reproducible comparison](../docs/adr/0012-complete-group-endpoints.md#multi-column-grouping-experiment).
 
 The connector supports `COUNT(*)`, `COUNT(column)` and the supported numeric
 `MIN`, `MAX`, `SUM` and `AVG` inputs. For `AVG`, Flight returns `SUM` and

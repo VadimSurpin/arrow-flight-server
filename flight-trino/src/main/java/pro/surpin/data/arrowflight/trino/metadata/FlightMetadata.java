@@ -369,19 +369,25 @@ public final class FlightMetadata implements ConnectorMetadata {
         if (!completeAggregationTable.equals(handle.remoteSchema() + "." + handle.remoteTable())
                 || partitioning.appliesTo(handle.remoteSchema(), handle.remoteTable())
                 || handle.hasAggregation() || handle.hasRowLimit() || handle.constraint().isNone()
-                || aggregates.isEmpty() || groupingSets.size() != 1 || groupingSets.getFirst().size() != 1
-                || !(groupingSets.getFirst().getFirst() instanceof FlightColumnHandle group)
-                || group.expression() != null || !group.remoteName().matches("[A-Za-z_][A-Za-z0-9_]*")
-                || !(group.type() instanceof IntegerType || group.type() instanceof BigintType)) {
+                || aggregates.isEmpty() || groupingSets.size() != 1 || groupingSets.getFirst().isEmpty()) {
             return Optional.empty();
         }
+        List<FlightColumnHandle> groups = new ArrayList<>();
+        Set<String> names = new LinkedHashSet<>();
+        for (ColumnHandle group : groupingSets.getFirst()) {
+            if (!(group instanceof FlightColumnHandle column) || column.expression() != null
+                    || !supportsGrouping(column.type()) || !column.remoteName().matches("[A-Za-z_][A-Za-z0-9_]*")
+                    || !names.add(lower(column.remoteName()))) {
+                return Optional.empty();
+            }
+            groups.add(column);
+        }
+        groups.forEach(column -> names.add(lower(column.name())));
         List<AggregateSpec> specifications = new ArrayList<>();
-        List<FlightColumnHandle> remoteColumns = new ArrayList<>(List.of(group));
-        List<FlightColumnHandle> outputs = new ArrayList<>(List.of(group));
+        List<FlightColumnHandle> remoteColumns = new ArrayList<>(groups);
+        List<FlightColumnHandle> outputs = new ArrayList<>(groups);
         List<ConnectorExpression> projections = new ArrayList<>();
         List<Assignment> resultAssignments = new ArrayList<>();
-        Set<String> names = new LinkedHashSet<>(List.of(lower(group.remoteName())));
-        names.add(lower(group.name()));
         for (int i = 0; i < aggregates.size(); i++) {
             var specification = completeSpecification(aggregates.get(i), assignments, i, names);
             if (specification.isEmpty()) {
@@ -397,10 +403,14 @@ public final class FlightMetadata implements ConnectorMetadata {
             resultAssignments.add(new Assignment(name, output, output.type()));
         }
 
-        FlightAggregation aggregation = new FlightAggregation(List.of(group), specifications);
+        FlightAggregation aggregation = new FlightAggregation(groups, specifications);
         List<FlightSplit> splits;
         try {
-            var plan = service.plan(FlightQueries.complete(handle, aggregation, columnQuote));
+            Optional<String> key = completeGroupKey(handle, groups);
+            if (key.isEmpty()) {
+                return Optional.empty();
+            }
+            var plan = service.plan(FlightQueries.complete(handle, aggregation, key.orElseThrow(), columnQuote));
             if (!matchesCompleteSchema(plan.getSchema(), remoteColumns)) {
                 return Optional.empty();
             }
@@ -416,6 +426,36 @@ public final class FlightMetadata implements ConnectorMetadata {
         }
         return Optional.of(new AggregationApplicationResult<>(handle.withCompleteAggregation(aggregation, outputs, splits),
                 projections, resultAssignments, Map.of(), false));
+    }
+
+    /**
+     * Selects the grouping column with the most independent file groups.
+     *
+     * @param table immutable table configured for complete aggregation
+     * @param groups physical grouping columns in query order
+     * @return the preferred key, or empty when no key qualifies
+     */
+    private Optional<String> completeGroupKey(FlightTableHandle table, List<FlightColumnHandle> groups) {
+        List<String> candidates = groups.stream()
+                .filter(column -> column.type() instanceof IntegerType || column.type() instanceof BigintType)
+                .map(FlightColumnHandle::remoteName)
+                .toList();
+        if (groups.size() == 1 || candidates.isEmpty()) {
+            return candidates.stream().findFirst();
+        }
+        return service.tableStatistics(table.remoteSchema(), table.remoteTable(), candidates).flatMap(statistics -> {
+            String best = null;
+            long bestGroups = 1;
+            for (String candidate : candidates) {
+                var column = statistics.columns().get(candidate);
+                long count = column == null ? 0 : column.separableGroups().orElse(0);
+                if (count > bestGroups) {
+                    best = candidate;
+                    bestGroups = count;
+                }
+            }
+            return Optional.ofNullable(best);
+        });
     }
 
     /**
