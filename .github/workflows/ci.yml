@@ -100,7 +100,7 @@ jobs:
           java-version: 21
           distribution: temurin
           cache: maven
-      - run: ./mvnw test --batch-mode --errors --fail-at-end
+      - run: ./mvnw --settings .github/maven-settings.xml test --batch-mode --errors --fail-at-end
 
   integration:
     runs-on: ubuntu-latest
